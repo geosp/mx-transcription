@@ -123,9 +123,8 @@ async def probe_media(path: Path, *, timeout_sec: float = 60.0) -> MediaInfo:
         timeout_sec=timeout_sec,
     )  # fmt: skip
     if result.returncode != 0:
-        raise MediaInvalidError(
-            f"media could not be read: {scrub_paths(result.stderr_text(300), path) or 'ffprobe failed'}"
-        )
+        detail = scrub_paths(result.stderr_text(300), path) or "ffprobe failed"
+        raise MediaInvalidError(f"media could not be read: {detail}")
     try:
         payload = json.loads(result.stdout or b"{}")
     except ValueError as exc:

@@ -136,12 +136,17 @@ def transcribe(path: Path, fields: dict[str, str]) -> None:
     )  # fmt: skip
     started = time.monotonic()
     final, names = follow_events(job["id"])
-    check(names[0] == "snapshot" and final["status"] == "complete",
-          f"SSE ended complete after {time.monotonic() - started:.1f}s ({len(names)} events)")  # fmt: skip
+    elapsed = time.monotonic() - started
+    check(
+        names[0] == "snapshot" and final["status"] == "complete",
+        f"SSE ended complete after {elapsed:.1f}s ({len(names)} events)",
+    )
     result = final["result"]
-    print(f"      language={result['language']} ({result['language_source']}, "
-          f"p={result['language_probability']}) segments={result['segment_count']} "
-          f"words={result['word_count']} model={result['model']}@{result['model_version']}")  # fmt: skip
+    print(
+        f"      language={result['language']} ({result['language_source']}, "
+        f"p={result['language_probability']}) segments={result['segment_count']} "
+        f"words={result['word_count']} model={result['model']}@{result['model_version']}"
+    )
 
     polled = get_json(f"/api/v1/transcriptions/{job['id']}")
     check(polled["status"] == "complete" and polled["progress"] == 1.0, "polling agrees")
