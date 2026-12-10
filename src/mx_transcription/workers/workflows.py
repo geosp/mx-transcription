@@ -10,8 +10,10 @@ activity heartbeats and has a `heartbeat_timeout`, so a dead worker's attempt fa
 about a minute and is retried elsewhere. Retries are bounded; activities raise
 non-retryable `ApplicationError`s typed with a job error code for failures that cannot
 improve on retry (invalid media, a refused request). Cancellation waits for the running
-activity to stop, then records `cancelled`. Final status writes run to completion even
-if cancellation arrives mid-write.
+activity to stop, then records `cancelled`. Status writes run to completion even if
+cancellation arrives mid-write; a cancellation received during a step-mark is then
+re-raised, so a job cancelled while queued never runs on. Final status writes swallow
+the re-raise, since the job has already reached its outcome.
 
 Adapted from MxWhisper `app/workflows/transcribe/workflow.py` (00d5f45) for the steps
 and IDs-only payloads, and from mx-tts-engine `workers/workflows.py` (9374bcb) for the
@@ -76,14 +78,24 @@ MARK_START_TO_CLOSE = timedelta(seconds=30)
 MARK_RETRY = RetryPolicy(maximum_attempts=5)
 
 
-async def _finish_uninterruptible(coro: Awaitable[T]) -> T:
-    """Run `coro` to completion even if workflow cancellation arrives mid-flight."""
+async def _finish_uninterruptible(coro: Awaitable[T], *, rethrow_cancellation: bool = True) -> T:
+    """Run `coro` to completion even if workflow cancellation arrives mid-flight.
+
+    Swallowing the cancellation here must not lose it: unless this is a final status
+    write (`rethrow_cancellation=False`), the cancellation is re-raised once the
+    write completes, so the workflow stops instead of continuing as if never cancelled.
+    """
     task = asyncio.ensure_future(coro)
+    pending: BaseException | None = None
     while True:
         try:
-            return await asyncio.shield(task)
-        except (asyncio.CancelledError, CancelledError):
-            continue
+            result = await asyncio.shield(task)
+            break
+        except (asyncio.CancelledError, CancelledError) as exc:
+            pending = exc
+    if pending is not None and rethrow_cancellation:
+        raise pending
+    return result
 
 
 def _failure(exc: ActivityError, step: str) -> tuple[str, str]:
@@ -156,22 +168,25 @@ class TranscriptionWorkflow:
                 cancellation_type=ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
             )
         except (asyncio.CancelledError, CancelledError):
-            await self._mark(MarkJobInput(job_id, "cancelled", stage="done"))
+            await self._mark(MarkJobInput(job_id, "cancelled", stage="done"), final=True)
             raise
         except ActivityError as exc:
             if isinstance(exc.cause, CancelledError):
-                await self._mark(MarkJobInput(job_id, "cancelled", stage="done"))
+                await self._mark(MarkJobInput(job_id, "cancelled", stage="done"), final=True)
                 raise
             code, message = _failure(exc, step)
             await self._mark(
-                MarkJobInput(job_id, "failed", stage=step, error_code=code, error_message=message)
+                MarkJobInput(job_id, "failed", stage=step, error_code=code, error_message=message),
+                final=True,
             )
             return "failed"
 
-        await self._mark(MarkJobInput(job_id, "complete", stage="done", progress=1.0))
+        await self._mark(MarkJobInput(job_id, "complete", stage="done", progress=1.0), final=True)
         return "complete"
 
-    async def _mark(self, mark: MarkJobInput) -> None:
+    async def _mark(self, mark: MarkJobInput, *, final: bool = False) -> None:
+        """Write a job status. `final` marks end the job, so a cancellation arriving
+        during the write is not re-raised; the write itself still completes."""
         await _finish_uninterruptible(
             workflow.execute_activity(
                 MARK_JOB_ACTIVITY,

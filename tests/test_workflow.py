@@ -203,3 +203,53 @@ async def test_cancel_during_transcription(
         assert description.status is not None and description.status.name == "CANCELED"
         assert (await api.get(f"{BASE}/{job_id}/transcript", headers=AUTH)).status_code == 409
     assert fake_engine.calls == []  # the engine request was abandoned mid-flight
+
+
+def slow_mark(services: Services, stage: str, seconds: float) -> asyncio.Event:
+    """Delay the first status mark that reaches `stage`, and signal when it starts.
+
+    Lets a test cancel exactly while that mark's activity is in flight, so the
+    cancellation lands on the workflow while it awaits the status write.
+    """
+    started = asyncio.Event()
+    original = services.jobs.mark
+    fired = False
+
+    async def hooked(job_id: str, status: Any, **kwargs: Any) -> bool:
+        nonlocal fired
+        if not fired and kwargs.get("stage") == stage:
+            fired = True
+            started.set()
+            await asyncio.sleep(seconds)
+        return await original(job_id, status, **kwargs)
+
+    services.jobs.mark = hooked  # type: ignore[method-assign]
+    return started
+
+
+async def test_cancel_while_first_mark_in_flight(
+    settings: Settings, services: Services, fake_engine: FakeEngine, mp3: bytes
+) -> None:
+    started = slow_mark(services, "preparing", 2.0)
+    async with stack(settings, services, fake_engine) as (api, _):
+        job_id = await submit(api, mp3)
+        await asyncio.wait_for(started.wait(), timeout=60)
+        response = await api.post(f"{BASE}/{job_id}/cancel", headers=AUTH)
+        assert response.status_code == 202
+        job = await wait_for(api, job_id, {"cancelled", "complete", "failed"}, timeout=30)
+        assert job["status"] == "cancelled" and job["cancel_requested"] is True
+        assert fake_engine.calls == []  # the queued job never moved on past the mark
+
+
+async def test_cancel_between_steps(
+    settings: Settings, services: Services, fake_engine: FakeEngine, mp3: bytes
+) -> None:
+    started = slow_mark(services, "transcribing", 2.0)
+    async with stack(settings, services, fake_engine) as (api, _):
+        job_id = await submit(api, mp3)
+        await asyncio.wait_for(started.wait(), timeout=60)
+        response = await api.post(f"{BASE}/{job_id}/cancel", headers=AUTH)
+        assert response.status_code == 202
+        job = await wait_for(api, job_id, {"cancelled", "complete", "failed"}, timeout=30)
+        assert job["status"] == "cancelled" and job["cancel_requested"] is True
+        assert fake_engine.calls == []  # inference never started on the way out
