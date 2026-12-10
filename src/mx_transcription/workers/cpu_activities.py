@@ -212,7 +212,7 @@ class CpuActivities:
                     sha256=stored.sha256,
                 )
             await self.segments.replace(job.id, _segment_rows(transcript))
-            await self.jobs.set_result(job.id, _summary(transcript, len(result.raw.segments)))
+            await self.jobs.set_result(job.id, _summary(transcript))
         return FinalizeTranscriptResult(
             segment_count=transcript.stats.segment_count,
             language=transcript.language,
@@ -282,7 +282,7 @@ def _segment_rows(transcript: Transcript) -> list[dict[str, Any]]:
     ]
 
 
-def _summary(transcript: Transcript, raw_segments: int) -> dict[str, Any]:
+def _summary(transcript: Transcript) -> dict[str, Any]:
     return {
         "schema_version": transcript.schema_version,
         "language": transcript.language,

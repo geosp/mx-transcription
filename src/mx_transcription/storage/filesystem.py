@@ -10,6 +10,7 @@ root.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import shutil
 from collections.abc import AsyncIterator
@@ -57,8 +58,6 @@ class FilesystemArtifactStore:
         return await asyncio.to_thread(move)
 
     async def put_bytes(self, key: str, data: bytes) -> StoredObject:
-        import hashlib
-
         dest = self._path(key)
         await asyncio.to_thread(atomic_write_bytes, dest, data, staging=self.staging_dir)
         return StoredObject(key=key, size=len(data), sha256=hashlib.sha256(data).hexdigest())

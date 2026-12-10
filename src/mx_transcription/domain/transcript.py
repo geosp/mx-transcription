@@ -31,8 +31,10 @@ from pydantic import BaseModel, ConfigDict, Field
 SCHEMA_VERSION = "1.0"
 PIPELINE_VERSION = "mx-transcription/0.1"
 
-# Whisper-family engines may end the last segment slightly past the decoded duration.
-END_TOLERANCE_SEC = 2.0
+# Whisper-family engines can end the last segment past the decoded duration (seen: 6 s on
+# 504 s of audio, from the padded final window). That end is kept as reported and noted
+# as a warning; only a segment that starts after the audio ends is treated as broken.
+START_TOLERANCE_SEC = 1.0
 ORDER_TOLERANCE_SEC = 0.05
 WORD_TOLERANCE_SEC = 0.5
 
@@ -204,12 +206,14 @@ def check_raw(raw: RawTranscription, *, duration: float | None) -> list[str]:
         if seg.start + ORDER_TOLERANCE_SEC < previous_start:
             reordered = True
         previous_start = max(previous_start, seg.start)
+        if duration is not None and seg.start > duration + START_TOLERANCE_SEC:
+            raise TranscriptValidationError(
+                f"{name} starts at {seg.start:.3f} s, after the audio's {duration:.3f} s"
+            )
         if duration is not None and seg.end > duration:
-            if seg.end > duration + END_TOLERANCE_SEC:
-                raise TranscriptValidationError(
-                    f"{name} ends at {seg.end:.3f} s, past the audio's {duration:.3f} s"
-                )
-            warnings.append(f"{name} ends {seg.end - duration:.3f} s past the audio duration")
+            warnings.append(
+                f"{name} ends {seg.end - duration:.3f} s past the audio duration (kept as reported)"
+            )
         for wpos, word in enumerate(seg.words or []):
             _finite(word.start, f"{name} word {wpos} start")
             _finite(word.end, f"{name} word {wpos} end")

@@ -22,6 +22,7 @@ repositories, the store and the workflow gateway.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import uuid
@@ -266,8 +267,6 @@ def parse_fields(fields: dict[str, str]) -> ParsedFields:
 
 
 def request_fingerprint(source_sha256: str, engine: str, parsed: ParsedFields) -> str:
-    import hashlib
-
     canonical = json.dumps(
         {
             "engine": engine,
@@ -481,7 +480,7 @@ async def submit_transcription(
     await services.artifacts.put(
         job_id,
         kind="source",
-        format=key.rsplit(".", 1)[-1] if "." in key.rsplit("/", 1)[-1] else "bin",
+        format=upload.filename.rsplit(".", 1)[-1].lower()[:16],
         storage_key=key,
         content_type=upload.content_type or "application/octet-stream",
         size_bytes=stored.size,

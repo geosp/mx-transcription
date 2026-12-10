@@ -132,7 +132,8 @@ def test_word_feature_states() -> None:
         ([seg(-0.5, 1, " x")], "starts before 0"),
         ([seg(2, 1, " x")], "ends before it starts"),
         ([seg(5, 6, " a"), seg(1, 2, " b")], None),  # reordered, not an error
-        ([seg(0, 13, " x")], "past the audio"),
+        ([seg(10.5, 13, " x")], None),  # ends past the audio: a warning, not an error
+        ([seg(12, 13, " x")], "after the audio"),
         ([seg(0, float("nan"), " x")], "not a finite"),
     ],
 )
@@ -146,8 +147,9 @@ def test_validation(segments: list[RawSegment], message: str | None) -> None:
 
 def test_small_overruns_are_warnings() -> None:
     words = [RawWord(text=" late", start=0.5, end=2.0)]
-    t = build(raw(seg(0, 11.0, " x", words)), duration=10.0, word_timestamps=True)
-    assert any("past the audio duration" in w for w in t.processing.warnings)
+    t = build(raw(seg(0, 16.0, " x", words)), duration=10.0, word_timestamps=True)
+    assert any("6.000 s past the audio duration" in w for w in t.processing.warnings)
+    assert t.segments[0].end_seconds == 16.0  # kept as the engine reported it
     assert any("outside its segment" in w for w in t.processing.warnings) is False
     t2 = build(raw(seg(0, 1.0, " x", words)), word_timestamps=True)
     assert any("outside its segment" in w for w in t2.processing.warnings)
