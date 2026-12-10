@@ -10,6 +10,7 @@ faster-whisper is imported only inside `load()`, so importing this module is che
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -101,7 +102,11 @@ class FasterWhisperBackend:
 
         path = self.model_name
         if not Path(path).is_dir():
-            path = download_model(self.model_name, cache_dir=self.download_root)
+            # With HF_HUB_OFFLINE=1 (no network) this only resolves an already fetched model.
+            offline = os.environ.get("HF_HUB_OFFLINE", "").lower() in ("1", "true", "yes")
+            path = download_model(
+                self.model_name, cache_dir=self.download_root, local_files_only=offline
+            )
         self._model = WhisperModel(
             path,
             device=self.device,

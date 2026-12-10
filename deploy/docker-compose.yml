@@ -1,0 +1,236 @@
+# mx-transcription self-hosted stack. See docs/getting-started.md and docs/deployment.md.
+#
+#   cp deploy/.env.example deploy/.env      # then set the secrets it lists
+#   docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
+#
+# Host ports default to values that do not collide with mx-knowledge or mx-tts-engine
+# (8000/7233/8080/5432 and 8010/7243/8090). PostgreSQL, Temporal and its UI have no
+# authentication of their own here, so they bind to 127.0.0.1 unless INFRA_BIND_ADDRESS
+# says otherwise. The engine publishes no port at all.
+#
+# Networks: `inference` is internal (no route to the outside world). Only the engine, the
+# transcription worker and the API (for health and capability checks) join it. The engine
+# loads its model from the `engine-models` volume, which the one-shot `engine-fetch`
+# service fills once from Hugging Face, so the engine itself never needs network egress.
+name: mx-transcription
+
+x-app-environment: &app-environment
+  DATABASE_URL: postgresql+asyncpg://mx_transcription:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/mx_transcription
+  TEMPORAL_ADDRESS: temporal:7233
+  TEMPORAL_NAMESPACE: default
+  STORAGE_ROOT: /data/storage
+  STT_ENABLED_ENGINES: ${STT_ENABLED_ENGINES:-faster-whisper}
+  STT_DEFAULT_ENGINE: ${STT_DEFAULT_ENGINE:-faster-whisper}
+  STT_FASTER_WHISPER_URL: http://faster-whisper:8191
+  STT_FASTER_WHISPER_API_KEY: ${ENGINE_API_KEY:?set ENGINE_API_KEY in deploy/.env}
+  MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
+  MAX_MEDIA_DURATION_SEC: ${MAX_MEDIA_DURATION_SEC:-21600}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  LOG_FORMAT: ${LOG_FORMAT:-json}
+
+x-core-build: &core-build
+  context: ..
+  dockerfile: deploy/Dockerfile
+
+x-app-depends-on: &app-depends-on
+  postgres:
+    condition: service_healthy
+  temporal:
+    condition: service_healthy
+  migrate:
+    condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: mx_transcription
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+      POSTGRES_DB: mx_transcription
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      - "${INFRA_BIND_ADDRESS:-127.0.0.1}:${POSTGRES_PORT:-5442}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mx_transcription -d mx_transcription"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [backend]
+    restart: unless-stopped
+
+  temporal-postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: temporal
+      POSTGRES_PASSWORD: temporal
+    volumes:
+      - temporal-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U temporal"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [backend]
+    restart: unless-stopped
+
+  temporal:
+    image: temporalio/auto-setup:1.24.2
+    depends_on:
+      temporal-postgres:
+        condition: service_healthy
+    environment:
+      DB: postgres12
+      DB_PORT: "5432"
+      POSTGRES_USER: temporal
+      POSTGRES_PWD: temporal
+      POSTGRES_SEEDS: temporal-postgres
+    ports:
+      - "${INFRA_BIND_ADDRESS:-127.0.0.1}:${TEMPORAL_PORT:-7253}:7233"
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "cluster", "health", "--address", "temporal:7233"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks: [backend]
+    restart: unless-stopped
+
+  temporal-ui:
+    image: temporalio/ui:2.31.2
+    depends_on:
+      temporal:
+        condition: service_healthy
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+    ports:
+      - "${INFRA_BIND_ADDRESS:-127.0.0.1}:${TEMPORAL_UI_PORT:-8095}:8080"
+    networks: [backend]
+    restart: unless-stopped
+
+  # Applies database migrations, then exits; the app services wait for it.
+  migrate:
+    build:
+      <<: *core-build
+      target: api
+    image: mx-transcription/api:${MX_TRANSCRIPTION_TAG:-local}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: *app-environment
+    command: ["alembic", "upgrade", "head"]
+    networks: [backend]
+    restart: "no"
+
+  api:
+    build:
+      <<: *core-build
+      target: api
+    image: mx-transcription/api:${MX_TRANSCRIPTION_TAG:-local}
+    depends_on: *app-depends-on
+    environment:
+      <<: *app-environment
+      # Comma-separated for rotation. The API refuses to start without API_KEY.
+      API_KEY: ${API_KEY:?set API_KEY in deploy/.env}
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+    volumes:
+      - storage-data:/data/storage
+    ports:
+      - "${API_BIND_ADDRESS:-127.0.0.1}:${API_PORT:-8020}:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    networks: [backend, inference]
+    restart: unless-stopped
+
+  cpu-worker:
+    build:
+      <<: *core-build
+      target: cpu-worker
+    image: mx-transcription/cpu-worker:${MX_TRANSCRIPTION_TAG:-local}
+    depends_on: *app-depends-on
+    environment: *app-environment
+    volumes:
+      - storage-data:/data/storage
+    networks: [backend]
+    restart: unless-stopped
+
+  stt-worker:
+    build:
+      <<: *core-build
+      target: stt-worker
+    image: mx-transcription/stt-worker:${MX_TRANSCRIPTION_TAG:-local}
+    depends_on: *app-depends-on
+    environment:
+      <<: *app-environment
+      STT_MAX_CONCURRENT: ${STT_MAX_CONCURRENT:-2}
+    volumes:
+      - storage-data:/data/storage
+    networks: [backend, inference]
+    restart: unless-stopped
+
+  # Downloads ENGINE_MODEL into the engine-models volume, then exits.
+  engine-fetch:
+    build:
+      context: ../engines/faster-whisper
+    image: mx-transcription/faster-whisper:${MX_TRANSCRIPTION_TAG:-local}
+    command: ["--fetch-only"]
+    environment:
+      ENGINE_MODEL: ${FASTER_WHISPER_MODEL:-small}
+    volumes:
+      - engine-models:/data/models
+    networks: [egress]
+    restart: "no"
+
+  faster-whisper:
+    build:
+      context: ../engines/faster-whisper
+    image: mx-transcription/faster-whisper:${MX_TRANSCRIPTION_TAG:-local}
+    depends_on:
+      engine-fetch:
+        condition: service_completed_successfully
+    environment:
+      ENGINE_MODEL: ${FASTER_WHISPER_MODEL:-small}
+      ENGINE_DEVICE: ${FASTER_WHISPER_DEVICE:-cpu}
+      ENGINE_COMPUTE_TYPE: ${FASTER_WHISPER_COMPUTE_TYPE:-int8}
+      ENGINE_CPU_THREADS: ${FASTER_WHISPER_CPU_THREADS:-0}
+      ENGINE_API_KEY: ${ENGINE_API_KEY:?set ENGINE_API_KEY in deploy/.env}
+      HF_HUB_OFFLINE: "1"
+    volumes:
+      - engine-models:/data/models
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8191/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 120s
+    networks: [inference]
+    restart: unless-stopped
+
+networks:
+  backend: {}
+  inference:
+    internal: true
+  egress: {}
+
+volumes:
+  postgres-data:
+    name: mx-transcription_postgres-data
+  temporal-postgres-data:
+    name: mx-transcription_temporal-postgres-data
+  storage-data:
+    name: mx-transcription_storage-data
+  engine-models:
+    name: mx-transcription_engine-models

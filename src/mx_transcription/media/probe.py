@@ -56,6 +56,13 @@ class MediaInfo:
         return asdict(self)
 
 
+def scrub_paths(text: str, *paths: Path) -> str:
+    """Tool output with local paths replaced by bare file names (it reaches API clients)."""
+    for path in paths:
+        text = text.replace(f"file:{path}", path.name).replace(str(path), path.name)
+    return text
+
+
 def _float(value: Any) -> float | None:
     try:
         result = float(value)
@@ -117,7 +124,7 @@ async def probe_media(path: Path, *, timeout_sec: float = 60.0) -> MediaInfo:
     )  # fmt: skip
     if result.returncode != 0:
         raise MediaInvalidError(
-            f"media could not be read: {result.stderr_text(300) or 'ffprobe failed'}"
+            f"media could not be read: {scrub_paths(result.stderr_text(300), path) or 'ffprobe failed'}"
         )
     try:
         payload = json.loads(result.stdout or b"{}")
@@ -146,4 +153,6 @@ async def normalize_audio(src: Path, dest: Path, *, timeout_sec: float = 1800.0)
         timeout_sec=timeout_sec,
     )  # fmt: skip
     if result.returncode != 0:
-        raise MediaToolError(f"audio normalization failed: {result.stderr_text(500)}")
+        raise MediaToolError(
+            f"audio normalization failed: {scrub_paths(result.stderr_text(500), src, dest)}"
+        )

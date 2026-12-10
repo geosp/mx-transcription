@@ -443,17 +443,30 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="mx-transcription faster-whisper engine")
     parser.add_argument("--host", default=os.environ.get("ENGINE_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("ENGINE_PORT", "8191")))
+    parser.add_argument(
+        "--fetch-only",
+        action="store_true",
+        help="download ENGINE_MODEL into ENGINE_MODEL_DIR and exit (for offline engines)",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
+    model_name = os.environ.get("ENGINE_MODEL", "small")
+    model_dir = os.environ.get("ENGINE_MODEL_DIR") or None
+    if args.fetch_only:
+        from faster_whisper.utils import download_model
+
+        path = download_model(model_name, cache_dir=model_dir)
+        logger.info("model %s is available at %s", model_name, path)
+        return
     api_key = os.environ.get("ENGINE_API_KEY") or None
     if api_key is None:
         logger.warning("ENGINE_API_KEY is not set: /v1/* is unauthenticated")
     backend = FasterWhisperBackend(
-        os.environ.get("ENGINE_MODEL", "small"),
+        model_name,
         device=os.environ.get("ENGINE_DEVICE", "auto"),
         compute_type=os.environ.get("ENGINE_COMPUTE_TYPE", "default"),
         cpu_threads=int(os.environ.get("ENGINE_CPU_THREADS", "0")),
-        download_root=os.environ.get("ENGINE_MODEL_DIR") or None,
+        download_root=model_dir,
     )
     app = create_app(
         backend,

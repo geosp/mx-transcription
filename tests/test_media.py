@@ -106,8 +106,9 @@ async def test_invalid_media(tmp_path: Path) -> None:
         await probe_media(video_without_audio(tmp_path / "silent.mp4"))
     corrupt = tmp_path / "corrupt.mp3"
     corrupt.write_bytes(b"ID3" + b"\x00" * 64)
-    with pytest.raises(MediaInvalidError):
+    with pytest.raises(MediaInvalidError) as caught:
         await probe_media(corrupt)
+    assert str(tmp_path) not in str(caught.value)
 
 
 async def test_subprocess_timeout_kills_the_process_group(tmp_path: Path) -> None:
