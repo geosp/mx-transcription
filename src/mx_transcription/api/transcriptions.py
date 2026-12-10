@@ -1,0 +1,728 @@
+"""`/api/v1/transcriptions`: submit media and follow a transcription job to its artifacts.
+
+Lifecycle of `POST`:
+
+1. Form fields (before the file) are parsed and checked against the selected engine's
+   live capabilities: unknown engine or bad field 422, unsupported language/option 422
+   (`unsupported_capability`), disabled engine 409, unreachable engine 503. An omitted
+   engine resolves to the current default and is stored on the job.
+2. The file streams to staging (size limit 413, leading-byte check 422) and is hashed.
+3. With an `Idempotency-Key`, an existing job for the same key and the same request is
+   returned (200, `Idempotent-Replayed: true`); a different request is 409.
+4. The source is stored, the job row inserted (`queued`) and `TranscriptionWorkflow`
+   started. If Temporal refuses, the row and files are removed again (503).
+
+The job then reports `stage`/`progress` (polling `GET` or SSE `/events`). Once complete,
+the canonical transcript, paged segments and every artifact format are available until
+the job is deleted.
+
+Route handlers only translate HTTP; storage, persistence and orchestration live in the
+repositories, the store and the workflow gateway.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from datetime import datetime
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from mx_transcription.api.auth import (
+    SettingsDep,
+    key_fingerprint,
+    presented_key,
+    require_api_key,
+    require_stream_auth,
+)
+from mx_transcription.api.engines import gate_submission, resolve_engine
+from mx_transcription.api.errors import ApiError, ErrorCode, error_responses, not_found
+from mx_transcription.api.events import job_event_stream
+from mx_transcription.api.services import Services, ServicesDep
+from mx_transcription.api.uploads import multipart_openapi, receive_upload
+from mx_transcription.domain.jobs import JobStatus
+from mx_transcription.formats import ARTIFACT_FORMATS, FORMATS, ArtifactFormat
+from mx_transcription.persistence.repositories import (
+    ArtifactRecord,
+    DuplicateIdempotencyKey,
+    JobRecord,
+    SegmentRecord,
+    reconcile_job,
+)
+from mx_transcription.storage.keys import check_job_id, job_prefix, sanitize_filename, source_key
+from mx_transcription.workers.types import TranscriptionInput, transcription_workflow_id
+
+logger = logging.getLogger(__name__)
+
+PREFIX = "/api/v1/transcriptions"
+FORM_FIELDS = ("engine", "language", "word_timestamps", "formats", "options")
+IDEMPOTENCY_KEY_MAX = 128
+
+router = APIRouter(
+    prefix=PREFIX, tags=["transcriptions"], responses=error_responses(ErrorCode.UNAUTHORIZED)
+)
+protected = [Depends(require_api_key)]
+
+
+# -- Models -----------------------------------------------------------------------------
+
+
+class SourceOut(BaseModel):
+    filename: str
+    content_type: str | None
+    size_bytes: int
+    sha256: str
+    duration_seconds: float | None = Field(description="Known once media is prepared.")
+    has_video: bool | None = None
+
+
+class JobErrorOut(BaseModel):
+    code: str = Field(description="Stable failure code, e.g. `media_invalid`, `engine_rejected`.")
+    message: str
+
+
+class JobLinks(BaseModel):
+    self: str
+    events: str
+    transcript: str | None = None
+    segments: str | None = None
+    artifacts: str | None = None
+
+
+class TranscriptionJobOut(BaseModel):
+    id: str
+    status: JobStatus
+    stage: str = Field(description="`queued`, `preparing`, `transcribing`, `finalizing`, `done`.")
+    progress: float = Field(ge=0, le=1, description="Overall progress from 0 to 1.")
+    progress_detail: dict[str, Any] | None = Field(
+        default=None, description="While transcribing: `processed_seconds`, `total_seconds`."
+    )
+    engine: str = Field(description="The engine this job runs on; never changes.")
+    language: str | None = Field(description="Requested language; `null` means detect.")
+    word_timestamps: bool
+    options: dict[str, Any]
+    formats: list[str]
+    source: SourceOut
+    result: dict[str, Any] | None = Field(
+        default=None, description="Summary once complete: language, counts, model, warnings."
+    )
+    error: JobErrorOut | None = None
+    cancel_requested: bool
+    created_at: datetime
+    updated_at: datetime
+    started_at: datetime | None
+    completed_at: datetime | None
+    links: JobLinks
+
+
+class TranscriptionJobList(BaseModel):
+    total: int
+    limit: int
+    offset: int
+    items: list[TranscriptionJobOut]
+
+
+class WordOut(BaseModel):
+    text: str
+    start_seconds: float
+    end_seconds: float
+    probability: float | None = None
+
+
+class SegmentOut(BaseModel):
+    id: str
+    index: int
+    start_seconds: float
+    end_seconds: float
+    text: str
+    char_start: int
+    char_end: int
+    speaker: str | None
+    words: list[WordOut] | None
+
+
+class SegmentPage(BaseModel):
+    total: int = Field(description="Segments matching the filter.")
+    offset: int
+    limit: int
+    next_offset: int | None
+    items: list[SegmentOut]
+
+
+class ArtifactOut(BaseModel):
+    format: str
+    content_type: str
+    size_bytes: int
+    sha256: str
+    created_at: datetime
+    url: str
+
+
+class ParsedFields(BaseModel):
+    engine: str | None
+    language: str | None
+    word_timestamps: bool
+    formats: list[ArtifactFormat]
+    options: dict[str, Any]
+
+
+# -- Helpers ----------------------------------------------------------------------------
+
+
+def job_out(job: JobRecord) -> TranscriptionJobOut:
+    base = f"{PREFIX}/{job.id}"
+    complete = job.status == "complete"
+    source_media = (job.media or {}).get("source") or {}
+    return TranscriptionJobOut(
+        id=job.id,
+        status=job.status,
+        stage=job.stage,
+        progress=job.progress,
+        progress_detail=job.progress_detail,
+        engine=job.engine,
+        language=job.language,
+        word_timestamps=job.word_timestamps,
+        options=job.options,
+        formats=job.formats,
+        source=SourceOut(
+            filename=job.source_filename,
+            content_type=job.source_content_type,
+            size_bytes=job.source_size,
+            sha256=job.source_sha256,
+            duration_seconds=source_media.get("duration_seconds"),
+            has_video=source_media.get("has_video"),
+        ),
+        result=job.result,
+        error=(
+            JobErrorOut(code=job.error_code or "internal_error", message=job.error_message or "")
+            if job.status == "failed"
+            else None
+        ),
+        cancel_requested=job.cancel_requested,
+        created_at=job.created_at,
+        updated_at=job.updated_at,
+        started_at=job.started_at,
+        completed_at=job.completed_at,
+        links=JobLinks(
+            self=base,
+            events=f"{base}/events",
+            transcript=f"{base}/transcript" if complete else None,
+            segments=f"{base}/segments" if complete else None,
+            artifacts=f"{base}/artifacts" if complete else None,
+        ),
+    )
+
+
+def _bool(name: str, value: str) -> bool:
+    lowered = value.strip().lower()
+    if lowered in ("true", "1", "yes", "on"):
+        return True
+    if lowered in ("false", "0", "no", "off", ""):
+        return False
+    raise ApiError(ErrorCode.VALIDATION_ERROR, f"{name} must be true or false")
+
+
+def parse_fields(fields: dict[str, str]) -> ParsedFields:
+    unknown = sorted(set(fields) - set(FORM_FIELDS))
+    if unknown:
+        raise ApiError(
+            ErrorCode.VALIDATION_ERROR,
+            f"unknown form field(s) {unknown}; allowed: {', '.join(FORM_FIELDS)}, file",
+        )
+    language = (fields.get("language") or "").strip().lower() or None
+    if language == "auto":
+        language = None
+    if language is not None and not (2 <= len(language) <= 3 and language.isalpha()):
+        raise ApiError(ErrorCode.VALIDATION_ERROR, "language must be an ISO 639-1 code or 'auto'")
+    formats_raw = [f.strip().lower() for f in (fields.get("formats") or "").split(",") if f.strip()]
+    bad = sorted(set(formats_raw) - set(ARTIFACT_FORMATS))
+    if bad:
+        raise ApiError(
+            ErrorCode.VALIDATION_ERROR,
+            f"unknown format(s) {bad}; allowed: {', '.join(ARTIFACT_FORMATS)}",
+        )
+    wanted = set(formats_raw) or set(ARTIFACT_FORMATS)
+    formats = [f for f in ARTIFACT_FORMATS if f in wanted or f == "json"]
+    options: dict[str, Any] = {}
+    if fields.get("options", "").strip():
+        try:
+            options = json.loads(fields["options"])
+        except ValueError as exc:
+            raise ApiError(ErrorCode.VALIDATION_ERROR, "options must be a JSON object") from exc
+        if not isinstance(options, dict):
+            raise ApiError(ErrorCode.VALIDATION_ERROR, "options must be a JSON object")
+    engine = (fields.get("engine") or "").strip() or None
+    return ParsedFields(
+        engine=engine,
+        language=language,
+        word_timestamps=_bool("word_timestamps", fields.get("word_timestamps", "")),
+        formats=formats,
+        options=options,
+    )
+
+
+def request_fingerprint(source_sha256: str, engine: str, parsed: ParsedFields) -> str:
+    import hashlib
+
+    canonical = json.dumps(
+        {
+            "engine": engine,
+            "formats": parsed.formats,
+            "language": parsed.language,
+            "options": parsed.options,
+            "source": source_sha256,
+            "word_timestamps": parsed.word_timestamps,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+async def _get_job(services: Services, job_id: str) -> JobRecord:
+    check_job_id(job_id)
+    job = await services.jobs.get(job_id)
+    if job is None:
+        raise not_found(f"transcription {job_id}")
+    return job
+
+
+async def _current_job(services: Services, job_id: str) -> JobRecord:
+    """The job, with a job whose workflow died already marked failed."""
+    job = await _get_job(services, job_id)
+    if job.is_terminal:
+        return job
+    current = await reconcile_job(services.jobs, services.workflows, job_id)
+    if current is None:
+        raise not_found(f"transcription {job_id}")
+    return current
+
+
+async def _completed_job(services: Services, job_id: str) -> JobRecord:
+    job = await _current_job(services, job_id)
+    if job.status != "complete":
+        raise ApiError(ErrorCode.NOT_COMPLETE, f"transcription {job_id} is {job.status}")
+    return job
+
+
+def _replay(job: JobRecord, fingerprint: str, response: Response) -> TranscriptionJobOut:
+    if job.request_fingerprint != fingerprint:
+        raise ApiError(
+            ErrorCode.IDEMPOTENCY_CONFLICT,
+            "this Idempotency-Key was already used for a different request",
+        )
+    response.status_code = status.HTTP_200_OK
+    response.headers["Idempotent-Replayed"] = "true"
+    response.headers["Location"] = f"{PREFIX}/{job.id}"
+    return job_out(job)
+
+
+def _download_name(job: JobRecord, extension: str) -> str:
+    stem = sanitize_filename(job.source_filename).rsplit(".", 1)[0] or "transcript"
+    return f"{stem}.{extension}"
+
+
+def _file_response(
+    services: Services, artifact: ArtifactRecord, filename: str
+) -> FileResponse | StreamingResponse:
+    headers = {"ETag": f'"{artifact.sha256}"', "Cache-Control": "no-cache"}
+    path = services.store.local_file(artifact.storage_key)
+    if path is not None:
+        return FileResponse(
+            path, media_type=artifact.content_type, filename=filename, headers=headers
+        )
+    headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    headers["Content-Length"] = str(artifact.size_bytes)
+    return StreamingResponse(
+        services.store.iter_bytes(artifact.storage_key),
+        media_type=artifact.content_type,
+        headers=headers,
+    )
+
+
+# -- Routes -----------------------------------------------------------------------------
+
+FIELD_DOCS: dict[str, dict[str, Any]] = {
+    "engine": {"type": "string", "description": "Engine name; omit for the default engine."},
+    "language": {
+        "type": "string",
+        "description": "ISO 639-1 code (e.g. `es`), or omit / `auto` to detect.",
+    },
+    "word_timestamps": {
+        "type": "boolean",
+        "default": False,
+        "description": "Request word-level timestamps (422 if the engine cannot).",
+    },
+    "formats": {
+        "type": "string",
+        "description": "Comma-separated artifact formats from json, txt, srt, vtt (default "
+        "all). The canonical JSON is always produced.",
+    },
+    "options": {
+        "type": "string",
+        "description": "JSON object of engine options listed in the engine's capabilities, "
+        'e.g. `{"beam_size": 5, "vad_filter": true}`.',
+    },
+}
+
+
+@router.post(
+    "",
+    response_model=TranscriptionJobOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=protected,
+    summary="Submit audio or video for transcription",
+    description=(
+        "Multipart upload. Send form fields before the `file` part. Returns 202 with the new "
+        "job. With an `Idempotency-Key` header, repeating the same request returns the "
+        "original job with 200 and `Idempotent-Replayed: true`."
+    ),
+    openapi_extra=multipart_openapi(FIELD_DOCS),
+    responses={
+        200: {"description": "Idempotent replay of an earlier identical request"},
+        **error_responses(
+            ErrorCode.VALIDATION_ERROR,
+            ErrorCode.UNSUPPORTED_MEDIA,
+            ErrorCode.UNSUPPORTED_CAPABILITY,
+            ErrorCode.PAYLOAD_TOO_LARGE,
+            ErrorCode.ENGINE_DISABLED,
+            ErrorCode.IDEMPOTENCY_CONFLICT,
+            ErrorCode.ENGINE_UNAVAILABLE,
+            ErrorCode.WORKFLOW_UNAVAILABLE,
+        ),
+    },
+)
+async def submit_transcription(
+    request: Request,
+    response: Response,
+    services: ServicesDep,
+    settings: SettingsDep,
+    idempotency_key: Annotated[
+        str | None,
+        Header(
+            alias="Idempotency-Key",
+            max_length=IDEMPOTENCY_KEY_MAX,
+            description="Client-chosen key that makes retries of this request safe.",
+        ),
+    ] = None,
+) -> TranscriptionJobOut:
+    if idempotency_key is not None and not idempotency_key.strip():
+        raise ApiError(ErrorCode.VALIDATION_ERROR, "Idempotency-Key must not be empty")
+    accepted: dict[str, Any] = {}
+
+    async def before_file(fields: dict[str, str]) -> None:
+        parsed = parse_fields(fields)
+        engine = await resolve_engine(services, parsed.engine)
+        await gate_submission(
+            services,
+            engine,
+            language=parsed.language,
+            word_timestamps=parsed.word_timestamps,
+            options=parsed.options,
+        )
+        accepted.update(parsed=parsed, engine=engine)
+
+    upload = await receive_upload(
+        request,
+        staging_dir=services.store.staging_dir,
+        max_bytes=settings.max_upload_bytes,
+        before_file=before_file,
+    )
+    try:
+        parsed: ParsedFields = accepted["parsed"]
+        engine: str = accepted["engine"]
+        fingerprint = request_fingerprint(upload.sha256, engine, parsed)
+        if idempotency_key is not None:
+            existing = await services.jobs.get_by_idempotency_key(idempotency_key)
+            if existing is not None:
+                return _replay(existing, fingerprint, response)
+
+        job_id = uuid.uuid4().hex
+        key = source_key(job_id, upload.filename)
+        stored = await services.store.put_file(key, upload.path, sha256=upload.sha256)
+    finally:
+        upload.path.unlink(missing_ok=True)
+
+    try:
+        job = await services.jobs.create(
+            {
+                "id": job_id,
+                "workflow_id": transcription_workflow_id(job_id),
+                "engine": engine,
+                "language": parsed.language,
+                "word_timestamps": parsed.word_timestamps,
+                "options": parsed.options,
+                "formats": list(parsed.formats),
+                "idempotency_key": idempotency_key,
+                "request_fingerprint": fingerprint,
+                "submitted_by": key_fingerprint(presented_key(request)),
+                "source_filename": upload.filename[:255],
+                "source_content_type": upload.content_type,
+                "source_size": stored.size,
+                "source_sha256": stored.sha256,
+                "source_key": key,
+            }
+        )
+    except DuplicateIdempotencyKey:
+        await services.store.delete_prefix(job_prefix(job_id))
+        assert idempotency_key is not None
+        existing = await services.jobs.get_by_idempotency_key(idempotency_key)
+        if existing is None:
+            raise
+        return _replay(existing, fingerprint, response)
+    except BaseException:
+        await services.store.delete_prefix(job_prefix(job_id))
+        raise
+
+    await services.artifacts.put(
+        job_id,
+        kind="source",
+        format=key.rsplit(".", 1)[-1] if "." in key.rsplit("/", 1)[-1] else "bin",
+        storage_key=key,
+        content_type=upload.content_type or "application/octet-stream",
+        size_bytes=stored.size,
+        sha256=stored.sha256,
+    )
+    try:
+        await services.workflows.start_transcription(
+            TranscriptionInput(
+                job_id=job_id,
+                engine=engine,
+                language=parsed.language,
+                word_timestamps=parsed.word_timestamps,
+                options=dict(parsed.options),
+                formats=list(parsed.formats),
+            )
+        )
+    except Exception as exc:
+        logger.exception("could not start the workflow for job %s", job_id)
+        await services.jobs.delete(job_id)
+        await services.store.delete_prefix(job_prefix(job_id))
+        raise ApiError(
+            ErrorCode.WORKFLOW_UNAVAILABLE, "could not start the transcription workflow"
+        ) from exc
+    logger.info("accepted job %s on engine %s (%d bytes)", job_id, engine, stored.size)
+    response.headers["Location"] = f"{PREFIX}/{job_id}"
+    return job_out(job)
+
+
+@router.get("", response_model=TranscriptionJobList, dependencies=protected, summary="List jobs")
+async def list_transcriptions(
+    services: ServicesDep,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    status_filter: Annotated[
+        Literal["queued", "running", "complete", "failed", "cancelled"] | None,
+        Query(alias="status"),
+    ] = None,
+) -> TranscriptionJobList:
+    total, jobs = await services.jobs.recent(limit=limit, offset=offset, status=status_filter)
+    return TranscriptionJobList(
+        total=total, limit=limit, offset=offset, items=[job_out(j) for j in jobs]
+    )
+
+
+@router.get(
+    "/{job_id}",
+    response_model=TranscriptionJobOut,
+    dependencies=protected,
+    summary="Job status and progress (polling)",
+    responses=error_responses(ErrorCode.NOT_FOUND),
+)
+async def get_transcription(job_id: str, services: ServicesDep) -> TranscriptionJobOut:
+    return job_out(await _current_job(services, job_id))
+
+
+@router.post(
+    "/{job_id}/cancel",
+    response_model=TranscriptionJobOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=protected,
+    summary="Cancel a queued or running job",
+    description="Returns 202 with `cancel_requested: true`; the job becomes `cancelled` once "
+    "its running step stops. Cancelling a finished job is 409 `job_terminal`.",
+    responses=error_responses(
+        ErrorCode.NOT_FOUND, ErrorCode.JOB_TERMINAL, ErrorCode.WORKFLOW_UNAVAILABLE
+    ),
+)
+async def cancel_transcription(job_id: str, services: ServicesDep) -> TranscriptionJobOut:
+    job = await _current_job(services, job_id)
+    if job.is_terminal:
+        raise ApiError(ErrorCode.JOB_TERMINAL, f"transcription {job_id} is already {job.status}")
+    await services.jobs.request_cancel(job_id)
+    try:
+        found = await services.workflows.cancel(job.workflow_id)
+    except Exception as exc:
+        raise ApiError(
+            ErrorCode.WORKFLOW_UNAVAILABLE, "could not reach the workflow service"
+        ) from exc
+    if not found:
+        await services.jobs.mark(job_id, "cancelled", stage="done")
+    return job_out(await _get_job(services, job_id))
+
+
+@router.delete(
+    "/{job_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=protected,
+    summary="Delete a finished job and all of its files",
+    responses=error_responses(ErrorCode.NOT_FOUND, ErrorCode.JOB_ACTIVE),
+)
+async def delete_transcription(job_id: str, services: ServicesDep) -> Response:
+    job = await _current_job(services, job_id)
+    if not job.is_terminal:
+        raise ApiError(
+            ErrorCode.JOB_ACTIVE, f"transcription {job_id} is {job.status}; cancel it first"
+        )
+    await services.store.delete_prefix(job_prefix(job_id))
+    await services.jobs.delete(job_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get(
+    "/{job_id}/events",
+    dependencies=[Depends(require_stream_auth("transcription", "job_id"))],
+    response_class=StreamingResponse,
+    summary="Stream job progress (Server-Sent Events)",
+    description=(
+        "Events: `snapshot` (first, current state), `update` (each change, `id` = revision) "
+        "and `deleted`. A `: keepalive` comment every 15 s; the stream closes after a terminal "
+        "status. On reconnect a new `snapshot` brings the client up to date. Browsers pass "
+        "`?sse_token=` from `POST /api/v1/auth/sse-token`."
+    ),
+    responses={200: {"content": {"text/event-stream": {}}}, **error_responses(ErrorCode.NOT_FOUND)},
+)
+async def transcription_events(job_id: str, services: ServicesDep) -> StreamingResponse:
+    await _current_job(services, job_id)
+
+    async def reconcile() -> None:
+        await reconcile_job(services.jobs, services.workflows, job_id)
+
+    stream = job_event_stream(
+        services.jobs,
+        job_id,
+        render=lambda job: job_out(job).model_dump_json(),
+        on_idle=reconcile,
+    )
+    return StreamingResponse(
+        stream,
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get(
+    "/{job_id}/transcript",
+    dependencies=protected,
+    response_class=FileResponse,
+    summary="Download the canonical transcript (JSON)",
+    description="Streams the stored canonical transcript (`schema_version` 1.0) from disk.",
+    responses={
+        200: {"content": {"application/json": {}}},
+        **error_responses(ErrorCode.NOT_FOUND, ErrorCode.NOT_COMPLETE),
+    },
+)
+async def get_transcript(job_id: str, services: ServicesDep) -> Response:
+    job = await _completed_job(services, job_id)
+    artifact = await services.artifacts.get(job_id, kind="transcript", format="json")
+    if artifact is None:
+        raise not_found("transcript artifact")
+    return _file_response(services, artifact, _download_name(job, "json"))
+
+
+def _segment_out(row: SegmentRecord, include_words: bool) -> SegmentOut:
+    return SegmentOut(
+        id=row.segment_id,
+        index=row.idx,
+        start_seconds=row.start_seconds,
+        end_seconds=row.end_seconds,
+        text=row.text,
+        char_start=row.char_start,
+        char_end=row.char_end,
+        speaker=row.speaker,
+        words=(
+            [WordOut.model_validate(w) for w in row.words]
+            if include_words and row.words is not None
+            else None
+        ),
+    )
+
+
+@router.get(
+    "/{job_id}/segments",
+    response_model=SegmentPage,
+    dependencies=protected,
+    summary="Page through transcript segments, optionally within a time range",
+    description="`start_seconds`/`end_seconds` keep segments that overlap the range.",
+    responses=error_responses(
+        ErrorCode.NOT_FOUND, ErrorCode.NOT_COMPLETE, ErrorCode.VALIDATION_ERROR
+    ),
+)
+async def get_segments(
+    job_id: str,
+    services: ServicesDep,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+    start_seconds: Annotated[float | None, Query(ge=0)] = None,
+    end_seconds: Annotated[float | None, Query(ge=0)] = None,
+    include_words: bool = True,
+) -> SegmentPage:
+    if start_seconds is not None and end_seconds is not None and end_seconds <= start_seconds:
+        raise ApiError(ErrorCode.VALIDATION_ERROR, "end_seconds must be greater than start_seconds")
+    await _completed_job(services, job_id)
+    total, rows = await services.segments.page(
+        job_id, offset=offset, limit=limit, start_seconds=start_seconds, end_seconds=end_seconds
+    )
+    next_offset = offset + len(rows) if offset + len(rows) < total else None
+    return SegmentPage(
+        total=total,
+        offset=offset,
+        limit=limit,
+        next_offset=next_offset,
+        items=[_segment_out(r, include_words) for r in rows],
+    )
+
+
+@router.get(
+    "/{job_id}/artifacts",
+    response_model=list[ArtifactOut],
+    dependencies=protected,
+    summary="List the transcript artifacts with sizes and SHA-256",
+    responses=error_responses(ErrorCode.NOT_FOUND, ErrorCode.NOT_COMPLETE),
+)
+async def list_artifacts(job_id: str, services: ServicesDep) -> list[ArtifactOut]:
+    await _completed_job(services, job_id)
+    return [
+        ArtifactOut(
+            format=a.format,
+            content_type=a.content_type,
+            size_bytes=a.size_bytes,
+            sha256=a.sha256,
+            created_at=a.created_at,
+            url=f"{PREFIX}/{job_id}/artifacts/{a.format}",
+        )
+        for a in await services.artifacts.for_job(job_id, kind="transcript")
+    ]
+
+
+@router.get(
+    "/{job_id}/artifacts/{fmt}",
+    dependencies=protected,
+    response_class=FileResponse,
+    summary="Download one artifact (json, txt, srt or vtt)",
+    description="Served from storage with `ETag` (the SHA-256) and HTTP range support.",
+    responses={
+        200: {"content": {spec.content_type.split(";")[0]: {} for spec in FORMATS.values()}},
+        **error_responses(ErrorCode.NOT_FOUND, ErrorCode.NOT_COMPLETE),
+    },
+)
+async def get_artifact(job_id: str, fmt: ArtifactFormat, services: ServicesDep) -> Response:
+    job = await _completed_job(services, job_id)
+    artifact = await services.artifacts.get(job_id, kind="transcript", format=fmt)
+    if artifact is None:
+        raise not_found(f"{fmt} artifact (formats produced: {', '.join(job.formats)})")
+    return _file_response(services, artifact, _download_name(job, FORMATS[fmt].extension))
