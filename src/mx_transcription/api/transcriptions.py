@@ -12,6 +12,12 @@ Lifecycle of `POST`:
 4. The source is stored, the job row inserted (`queued`) and `TranscriptionWorkflow`
    started. If Temporal refuses, the row and files are removed again (503).
 
+`POST /from-url` is the same contract with a JSON body carrying a media link instead
+of a file: the URL is validated here (scheme, length, credentials, literal private IP),
+the fingerprint covers the normalized URL, and the source fields stay null until the
+`fetch_media` workflow step downloads the media. URL ingestion is served only when a
+fetcher is configured; otherwise the endpoint answers 409 `ingestion_disabled`.
+
 The job then reports `stage`/`progress` (polling `GET` or SSE `/events`). Once complete,
 the canonical transcript, paged segments and every artifact format are available until
 the job is deleted.
@@ -23,15 +29,17 @@ repositories, the store and the workflow gateway.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import uuid
 from datetime import datetime
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from mx_transcription.api.auth import (
     SettingsDep,
@@ -73,12 +81,14 @@ protected = [Depends(require_api_key)]
 
 
 class SourceOut(BaseModel):
-    filename: str
+    # For URL jobs these are null until the download lands; `url` is the submitted link.
+    filename: str | None
     content_type: str | None
-    size_bytes: int
-    sha256: str
+    size_bytes: int | None
+    sha256: str | None
     duration_seconds: float | None = Field(description="Known once media is prepared.")
     has_video: bool | None = None
+    url: str | None = None
 
 
 class JobErrorOut(BaseModel):
@@ -97,7 +107,9 @@ class JobLinks(BaseModel):
 class TranscriptionJobOut(BaseModel):
     id: str
     status: JobStatus
-    stage: str = Field(description="`queued`, `preparing`, `transcribing`, `finalizing`, `done`.")
+    stage: str = Field(
+        description="`queued`, `downloading`, `preparing`, `transcribing`, `finalizing`, `done`."
+    )
     progress: float = Field(ge=0, le=1, description="Overall progress from 0 to 1.")
     progress_detail: dict[str, Any] | None = Field(
         default=None, description="While transcribing: `processed_seconds`, `total_seconds`."
@@ -171,6 +183,19 @@ class ParsedFields(BaseModel):
     options: dict[str, Any]
 
 
+class FromUrlIn(BaseModel):
+    """JSON body of `POST /from-url`; same fields as the upload form minus the file."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+    engine: str | None = None
+    language: str | None = None
+    word_timestamps: bool = False
+    formats: list[str] | None = None
+    options: dict[str, Any] | None = None
+
+
 # -- Helpers ----------------------------------------------------------------------------
 
 
@@ -196,6 +221,7 @@ def job_out(job: JobRecord) -> TranscriptionJobOut:
             sha256=job.source_sha256,
             duration_seconds=source_media.get("duration_seconds"),
             has_video=source_media.get("has_video"),
+            url=job.source_url,
         ),
         result=job.result,
         error=(
@@ -282,6 +308,71 @@ def request_fingerprint(source_sha256: str, engine: str, parsed: ParsedFields) -
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+MAX_URL_CHARS = 2048
+
+
+def _is_refused_literal_ip(host: str) -> bool:
+    """Cheap submit-time refusal of literal private/refused IPs. The fetcher's
+    connect-time guard is the authoritative check (it also sees what the name
+    resolves to); this only answers obviously-bad URLs without creating a job."""
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False  # not a literal IP; resolution is the fetcher's problem
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or (ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10"))
+    )
+
+
+def normalize_submission_url(url: str) -> str:
+    """Validate and normalize a submitted URL (D3/D4): http(s) only, no credentials,
+    bounded length; lowercase scheme/host, drop the fragment, keep the query."""
+    raw = url.strip()
+    if not raw or len(raw) > MAX_URL_CHARS:
+        raise ApiError(ErrorCode.VALIDATION_ERROR, f"url must be 1-{MAX_URL_CHARS} characters")
+    try:
+        parts = urlsplit(raw)
+    except ValueError as exc:
+        raise ApiError(ErrorCode.VALIDATION_ERROR, "url is not parseable") from exc
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ApiError(ErrorCode.VALIDATION_ERROR, "url scheme must be http or https")
+    if parts.username or parts.password:
+        raise ApiError(ErrorCode.VALIDATION_ERROR, "url must not carry credentials")
+    host = parts.hostname or ""
+    if not host:
+        raise ApiError(ErrorCode.VALIDATION_ERROR, "url must have a host")
+    if _is_refused_literal_ip(host):
+        raise ApiError(ErrorCode.VALIDATION_ERROR, "url host is a private or reserved address")
+    netloc = host.lower()
+    if parts.port:
+        netloc = f"{netloc}:{parts.port}"
+    return urlunsplit((scheme, netloc, parts.path, parts.query, ""))
+
+
+def url_fingerprint(normalized_url: str, engine: str, parsed: ParsedFields) -> str:
+    """The upload fingerprint with the normalized URL in place of the file hash."""
+    canonical = json.dumps(
+        {
+            "engine": engine,
+            "formats": parsed.formats,
+            "language": parsed.language,
+            "options": parsed.options,
+            "url": normalized_url,
+            "word_timestamps": parsed.word_timestamps,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
 async def _get_job(services: Services, job_id: str) -> JobRecord:
     check_job_id(job_id)
     job = await services.jobs.get(job_id)
@@ -321,7 +412,7 @@ def _replay(job: JobRecord, fingerprint: str, response: Response) -> Transcripti
 
 
 def _download_name(job: JobRecord, extension: str) -> str:
-    stem = sanitize_filename(job.source_filename).rsplit(".", 1)[0] or "transcript"
+    stem = sanitize_filename(job.source_filename or "media").rsplit(".", 1)[0] or "transcript"
     return f"{stem}.{extension}"
 
 
@@ -505,6 +596,128 @@ async def submit_transcription(
             ErrorCode.WORKFLOW_UNAVAILABLE, "could not start the transcription workflow"
         ) from exc
     logger.info("accepted job %s on engine %s (%d bytes)", job_id, engine, stored.size)
+    response.headers["Location"] = f"{PREFIX}/{job_id}"
+    return job_out(job)
+
+
+@router.post(
+    "/from-url",
+    response_model=TranscriptionJobOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=protected,
+    summary="Submit a media URL for transcription",
+    description=(
+        "JSON body with a media link; the backend downloads it through its isolated "
+        "fetcher service before preparing. Bad URLs (scheme, credentials, length, literal "
+        "private IP) are 422 and create no job. The same `Idempotency-Key` and URL return "
+        "the original job with 200 and `Idempotent-Replayed: true`; the key with a "
+        "different URL is 409. Without a configured fetcher this is 409 `ingestion_disabled`."
+    ),
+    responses={
+        200: {"description": "Idempotent replay of an earlier identical request"},
+        **error_responses(
+            ErrorCode.VALIDATION_ERROR,
+            ErrorCode.INGESTION_DISABLED,
+            ErrorCode.ENGINE_DISABLED,
+            ErrorCode.UNSUPPORTED_CAPABILITY,
+            ErrorCode.IDEMPOTENCY_CONFLICT,
+            ErrorCode.ENGINE_UNAVAILABLE,
+            ErrorCode.WORKFLOW_UNAVAILABLE,
+        ),
+    },
+)
+async def submit_transcription_from_url(
+    request: Request,
+    response: Response,
+    body: FromUrlIn,
+    services: ServicesDep,
+    settings: SettingsDep,
+    idempotency_key: Annotated[
+        str | None,
+        Header(
+            alias="Idempotency-Key",
+            max_length=IDEMPOTENCY_KEY_MAX,
+            description="Client-chosen key that makes retries of this request safe.",
+        ),
+    ] = None,
+) -> TranscriptionJobOut:
+    if not settings.url_ingestion_ready:
+        raise ApiError(
+            ErrorCode.INGESTION_DISABLED, "URL ingestion is not enabled on this deployment"
+        )
+    if idempotency_key is not None and not idempotency_key.strip():
+        raise ApiError(ErrorCode.VALIDATION_ERROR, "Idempotency-Key must not be empty")
+    normalized = normalize_submission_url(body.url)
+    fields: dict[str, str] = {"word_timestamps": "true" if body.word_timestamps else "false"}
+    for name, value in (
+        ("engine", body.engine),
+        ("language", body.language),
+        ("formats", ",".join(body.formats) if body.formats is not None else None),
+        ("options", json.dumps(body.options) if body.options else None),
+    ):
+        if value:
+            fields[name] = value
+    parsed = parse_fields(fields)
+    engine = await resolve_engine(services, parsed.engine)
+    await gate_submission(
+        services,
+        engine,
+        language=parsed.language,
+        word_timestamps=parsed.word_timestamps,
+        options=parsed.options,
+    )
+    fingerprint = url_fingerprint(normalized, engine, parsed)
+    if idempotency_key is not None:
+        existing = await services.jobs.get_by_idempotency_key(idempotency_key)
+        if existing is not None:
+            return _replay(existing, fingerprint, response)
+
+    # The source arrives later, through the workflow's fetch_media step; only the URL
+    # is stored now, and SourceOut reports the source fields as null until it lands.
+    job_id = uuid.uuid4().hex
+    try:
+        job = await services.jobs.create(
+            {
+                "id": job_id,
+                "workflow_id": transcription_workflow_id(job_id),
+                "engine": engine,
+                "language": parsed.language,
+                "word_timestamps": parsed.word_timestamps,
+                "options": parsed.options,
+                "formats": list(parsed.formats),
+                "idempotency_key": idempotency_key,
+                "request_fingerprint": fingerprint,
+                "submitted_by": key_fingerprint(presented_key(request)),
+                "source_url": body.url.strip()[:MAX_URL_CHARS],
+            }
+        )
+    except DuplicateIdempotencyKey:
+        assert idempotency_key is not None
+        existing = await services.jobs.get_by_idempotency_key(idempotency_key)
+        if existing is None:
+            raise
+        return _replay(existing, fingerprint, response)
+
+    try:
+        await services.workflows.start_transcription(
+            TranscriptionInput(
+                job_id=job_id,
+                engine=engine,
+                language=parsed.language,
+                word_timestamps=parsed.word_timestamps,
+                options=dict(parsed.options),
+                formats=list(parsed.formats),
+                source_url=body.url.strip(),
+                fetch_wall_timeout_sec=settings.fetch_timeout_sec,
+            )
+        )
+    except Exception as exc:
+        logger.exception("could not start the workflow for job %s", job_id)
+        await services.jobs.delete(job_id)
+        raise ApiError(
+            ErrorCode.WORKFLOW_UNAVAILABLE, "could not start the transcription workflow"
+        ) from exc
+    logger.info("accepted URL job %s on engine %s", job_id, engine)
     response.headers["Location"] = f"{PREFIX}/{job_id}"
     return job_out(job)
 

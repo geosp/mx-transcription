@@ -1,17 +1,19 @@
-"""`TranscriptionWorkflow`: prepare media, transcribe, finalize, with status marks.
+"""`TranscriptionWorkflow`: optionally fetch a URL, prepare media, transcribe, finalize.
 
-    mark running/preparing -> prepare_media      (CPU queue: probe, validate, normalize)
-    mark transcribing      -> transcribe_audio   (STT queue: engine call, raw result saved)
-    mark finalizing        -> finalize_transcript (CPU queue: canonical transcript, artifacts)
+    mark running/downloading -> fetch_media       (CPU queue: URL jobs only, via the fetcher)
+    mark running/preparing   -> prepare_media     (CPU queue: probe, validate, normalize)
+    mark transcribing        -> transcribe_audio  (STT queue: engine call, raw result saved)
+    mark finalizing          -> finalize_transcript (CPU queue: canonical transcript, artifacts)
     mark complete
 
-The workflow is deterministic and passes only ids, keys and small metadata. Every
-activity heartbeats and has a `heartbeat_timeout`, so a dead worker's attempt fails in
-about a minute and is retried elsewhere. Retries are bounded; activities raise
-non-retryable `ApplicationError`s typed with a job error code for failures that cannot
-improve on retry (invalid media, a refused request). Cancellation waits for the running
-activity to stop, then records `cancelled`. Final status writes run to completion even
-if cancellation arrives mid-write.
+`fetch_media` runs only when the input carries a `source_url`, so upload workflows
+(including those already running when this shipped) replay unchanged. Every activity
+heartbeats and has a `heartbeat_timeout`, so a dead worker's attempt fails in about a
+minute and is retried elsewhere. Retries are bounded; activities raise non-retryable
+`ApplicationError`s typed with a job error code for failures that cannot improve on
+retry (invalid media, a refused request). Cancellation waits for the running activity
+to stop, then records `cancelled`. Final status writes run to completion even if
+cancellation arrives mid-write.
 
 Adapted from MxWhisper `app/workflows/transcribe/workflow.py` (00d5f45) for the steps
 and IDs-only payloads, and from mx-tts-engine `workers/workflows.py` (9374bcb) for the
@@ -33,15 +35,17 @@ from temporalio.exceptions import TimeoutError as ActivityTimeoutError
 from temporalio.workflow import ActivityCancellationType
 
 with workflow.unsafe.imports_passed_through():
-    from mx_transcription.domain.jobs import JOB_ERROR_CODES
+    from mx_transcription.domain.jobs import JOB_ERROR_CODES, stage_progress
     from mx_transcription.workers.types import (
         CPU_TASK_QUEUE,
+        FETCH_MEDIA_ACTIVITY,
         FINALIZE_TRANSCRIPT_ACTIVITY,
         MARK_JOB_ACTIVITY,
         PREPARE_MEDIA_ACTIVITY,
         STT_TASK_QUEUE,
         TRANSCRIBE_AUDIO_ACTIVITY,
         TRANSCRIPTION_WORKFLOW,
+        FetchMediaInput,
         FinalizeTranscriptInput,
         FinalizeTranscriptResult,
         MarkJobInput,
@@ -55,6 +59,11 @@ with workflow.unsafe.imports_passed_through():
 T = TypeVar("T")
 
 HEARTBEAT_TIMEOUT = timedelta(seconds=60)
+
+# The fetch is bounded client-side by FETCH_TIMEOUT_SEC (carried in the input); the
+# attempt gets 120 s of slack on top to finish its final flush.
+FETCH_RETRY_SLACK_SEC = 120
+FETCH_RETRY = RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=2))
 
 PREPARE_START_TO_CLOSE = timedelta(hours=1)
 PREPARE_RETRY = RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=2))
@@ -106,7 +115,33 @@ class TranscriptionWorkflow:
         job_id = input.job_id
         step = "preparing"
         try:
-            await self._mark(MarkJobInput(job_id, "running", stage="preparing", progress=0.0))
+            if input.source_url:
+                step = "downloading"
+                await self._mark(MarkJobInput(job_id, "running", stage="downloading", progress=0.0))
+                await workflow.execute_activity(
+                    FETCH_MEDIA_ACTIVITY,
+                    FetchMediaInput(job_id=job_id, url=input.source_url),
+                    task_queue=CPU_TASK_QUEUE,
+                    start_to_close_timeout=timedelta(
+                        seconds=input.fetch_wall_timeout_sec + FETCH_RETRY_SLACK_SEC
+                    ),
+                    heartbeat_timeout=HEARTBEAT_TIMEOUT,
+                    retry_policy=FETCH_RETRY,
+                    cancellation_type=ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+                )
+                # `downloading` ends at 0.05; the preparing mark resumes from there so
+                # progress never moves backward (D5).
+                await self._mark(
+                    MarkJobInput(
+                        job_id,
+                        "running",
+                        stage="preparing",
+                        progress=stage_progress("downloading", 1.0),
+                    )
+                )
+            else:
+                await self._mark(MarkJobInput(job_id, "running", stage="preparing", progress=0.0))
+            step = "preparing"
             prepared = await workflow.execute_activity(
                 PREPARE_MEDIA_ACTIVITY,
                 PrepareMediaInput(job_id=job_id),

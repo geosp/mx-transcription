@@ -14,6 +14,7 @@ flowchart TD
     CPU["cpu-worker<br/>workflow, FFmpeg, artifacts"]
     STT["stt-worker<br/>engine calls"]
     Engine["faster-whisper engine<br/>(own image, own network)"]
+    Fetcher["yt-dlp fetcher<br/>(own image, fetch network)"]
 
     Clients -->|"/api/v1"| API
     API --> DB
@@ -27,6 +28,7 @@ flowchart TD
     STT --> DB
     STT --> Storage
     STT -->|"http-stt-v1"| Engine
+    CPU -->|"POST /v1/fetch (URL jobs)"| Fetcher
 ```
 
 | Component | Code | Does | Never does |
@@ -35,8 +37,9 @@ flowchart TD
 | `cpu-worker` | `workers.cpu_main` | Hosts `TranscriptionWorkflow`; probes, validates and normalizes media; builds the canonical transcript; renders artifacts; writes status | Call an engine or import an ML library |
 | `stt-worker` | `workers.stt_main` | Sends normalized audio to the job's engine, streams engine progress to the job row, stores the engine result | Load a model, run FFmpeg or host workflows |
 | Engine service | `engines/faster-whisper` | Loads one Whisper model (CPU int8 or CUDA) and serves `/health`, `/v1/capabilities`, `/v1/audio/transcriptions` | Know about Temporal, PostgreSQL, jobs, MCP or mx-knowledge |
+| Fetcher service | `fetchers/yt-dlp` | Downloads one media URL for the cpu worker at `POST /v1/fetch`, guarded at connect time against private/resolved addresses, with byte and duration caps | Know about Temporal, PostgreSQL, jobs, MCP or mx-knowledge |
 
-The three core roles share one Python package and one Dockerfile (targets `api`, `cpu-worker`, `stt-worker`). Only the `cpu-worker` image contains FFmpeg. The engine is a separate project with its own `pyproject.toml`, lock file and image. A test blocks `torch`, `whisper`, `faster_whisper`, `ctranslate2`, `numpy`, `pgvector` and `sentence_transformers` and imports every core module to keep it that way (`tests/test_dependency_isolation.py`).
+The three core roles share one Python package and one Dockerfile (targets `api`, `cpu-worker`, `stt-worker`). Only the `cpu-worker` image contains FFmpeg. The engine and the fetcher are separate projects, each with its own `pyproject.toml`, lock file and image. A test blocks `torch`, `whisper`, `faster_whisper`, `ctranslate2`, `numpy`, `pgvector`, `yt-dlp` and `sentence_transformers` and imports every core module to keep it that way (`tests/test_dependency_isolation.py`).
 
 ## Package layout
 
@@ -51,6 +54,7 @@ src/mx_transcription/
   transcription/    capability model and engine table, provider contract, HTTP provider
   workers/          workflow, CPU and STT activities, worker entry points, shared types
 engines/faster-whisper/   independent inference service (separate project)
+fetchers/yt-dlp/          independent URL fetch service (separate project)
 migrations/               Alembic
 deploy/                   Dockerfile, docker-compose.yml, .env.example
 ```
@@ -80,7 +84,8 @@ sequenceDiagram
     C->>A: GET .../transcript, .../segments, .../artifacts/{fmt}
 ```
 
-1. **Submit.** Form fields arrive before the file. When the file part starts, the API resolves the engine (an omitted engine becomes the current default) and checks the request against that engine's live capabilities. Only then does it accept the file, streaming it into staging with a byte limit, a leading-byte check and a running SHA-256. The source is stored under `jobs/<id>/source/`, the job row is inserted as `queued`, and the workflow starts. If Temporal refuses, the row and files are removed (503).
+1. **Submit.** Form fields arrive before the file. When the file part starts, the API resolves the engine (an omitted engine becomes the current default) and checks the request against that engine's live capabilities. Only then does it accept the file, streaming it into staging with a byte limit, a leading-byte check and a running SHA-256. The source is stored under `jobs/<id>/source/`, the job row is inserted as `queued`, and the workflow starts. If Temporal refuses, the row and files are removed (503). `POST .../from-url` is the same gate with a JSON body: only the validated URL is stored; the media itself arrives in step 1a.
+1a. **Download** (`cpu-worker`, URL jobs only). `fetch_media` streams the URL through the fetcher with the upload byte cap and the same leading-byte and extension checks, writing progress in the `downloading` stage (0–0.05). The commit of the source object and the job's source fields is one uninterruptible step; a cancellation before it deletes the partial staging file.
 2. **Prepare** (`cpu-worker`). FFprobe must find an allowed container and an audio stream, and the duration must be within `MAX_MEDIA_DURATION_SEC`. FFmpeg writes the first audio stream as 16 kHz mono 16-bit FLAC. Video tracks are dropped here.
 3. **Transcribe** (`stt-worker`). The activity first looks for a stored engine result with the same fingerprint (audio SHA-256, engine, language, options). If there is none, it calls the job's engine. Progress events become `progress`/`progress_detail` on the job row, written at most every 2 s. The result is stored as `jobs/<id>/work/engine-result.json` as soon as it arrives.
 4. **Finalize** (`cpu-worker`). The engine result becomes the canonical transcript, which is validated and then rendered into each requested format. Segments are written to `transcript_segments` for paging, and a result summary goes on the job.
@@ -93,6 +98,7 @@ sequenceDiagram
 | Activity | Queue | Timeouts | Retries |
 | --- | --- | --- | --- |
 | `mark_job` | cpu | 30 s | 5 attempts |
+| `fetch_media` | cpu | `FETCH_TIMEOUT_SEC` + 120 s start-to-close, 60 s heartbeat | 3 attempts, 2 s initial; only connection-level failures retry, typed `media_unavailable`/`media_too_large` do not |
 | `prepare_media` | cpu | 1 h start-to-close, 60 s heartbeat | 3 attempts; `media_invalid` and `media_too_long` are not retried |
 | `transcribe_audio` | stt | 5 h start-to-close, 12 h schedule-to-close, 60 s heartbeat | 6 attempts, 10 s initial backoff ×2, capped at 2 min. Outages (connection refused, 5xx) retry; a timeout retries once; `engine_rejected` (4xx) and `engine_invalid_response` do not retry |
 | `finalize_transcript` | cpu | 15 min, 60 s heartbeat | 3 attempts; `transcript_invalid` is not retried |
@@ -100,7 +106,7 @@ sequenceDiagram
 - **Heartbeats.** Long activities heartbeat every 10 s, so a dead worker's attempt fails within about a minute and is retried on another worker. The workers cap the SDK's heartbeat throttle at 5 s, because cancellation reaches an activity only through a heartbeat reply.
 - **Idempotency.** Status writes from workers apply only to active jobs, so a terminal status is final. Segment and artifact writes replace earlier rows, and storage writes are atomic replaces. A retried attempt therefore converges on the same state instead of duplicating it.
 - **No repeated inference.** The engine result is stored before the activity returns. A retry after a crash, or after a database error that follows the engine call, reuses it.
-- **Cancellation.** `POST .../cancel` sets `cancel_requested` and cancels the workflow. The running activity notices on its next heartbeat. FFmpeg's process group is killed, or the engine request is abandoned, and a streaming engine stops decoding at the next segment. The job becomes `cancelled`. Cancellation is best effort: a step that finishes before the request reaches it keeps its result, and a short job may complete anyway.
+- **Cancellation.** `POST .../cancel` sets `cancel_requested` and cancels the workflow. The running activity notices on its next heartbeat. FFmpeg's process group is killed, the engine request is abandoned, a streaming engine stops decoding at the next segment, and a URL download in progress discards its partial staging file. The job becomes `cancelled`. Cancellation is best effort: a step that finishes before the request reaches it keeps its result, and a short job may complete anyway.
 - **Recovery.** A job whose workflow is gone (terminated, timed out, or never started past a 60 s grace period) is marked `failed` with `workflow_lost` when it is next read or streamed.
 - **Accepted work never switches engines.** The engine is chosen at submission and stored on the job and the workflow input. Workers do not re-check engine state, so accepted work finishes even if its engine is disabled later.
 
@@ -155,11 +161,11 @@ Artifacts (`formats.py`) are all rendered from this model. TXT is `text`. SRT an
 
 ## Persistence and storage
 
-PostgreSQL holds application state (`persistence/models.py`, migration `0001`):
+PostgreSQL holds application state (`persistence/models.py`, migrations `0001`–`0002`):
 
 | Table | Holds |
 | --- | --- |
-| `transcription_jobs` | Status, stage, progress, `revision`, engine and options, source metadata (name, type, size, SHA-256, key), probe results, result summary, failure code and message, `idempotency_key` (unique), `request_fingerprint`, `submitted_by` (a short key hash) and timestamps |
+| `transcription_jobs` | Status, stage, progress, `revision`, engine and options, `source_url` (URL jobs) and source metadata (name, type, size, SHA-256, key — nullable until a URL download lands), probe results, result summary, failure code and message, `idempotency_key` (unique), `request_fingerprint`, `submitted_by` (a short key hash) and timestamps |
 | `transcript_segments` | One row per segment, indexed by `(job_id, start_seconds)` for paging and time ranges |
 | `artifacts` | Kind (`source`, `audio`, `engine_result`, `transcript`), format, storage key, content type, size and SHA-256 |
 | `engine_config` | Enabled engines and the default |
@@ -195,8 +201,8 @@ The filesystem store resolves every key under `STORAGE_ROOT` and refuses `..`, a
 | Log sanitization | Logs carry ids, statuses, sizes and durations; never keys, file contents or transcript text. Tool error messages shown to clients have storage paths replaced by file names; engine URLs never appear in API responses |
 | Artifact access | Every download goes through an authenticated route; SSE accepts a 60-second token scoped to one job for browsers |
 | Inference isolation | The engine requires `ENGINE_API_KEY`, publishes no host port, and sits on an internal Compose network with no route out; it loads its model offline from a volume filled by the one-shot `engine-fetch` service |
-| URL ingestion | Not implemented (MxWhisper's yt-dlp download path was deferred); only uploads are accepted |
+| URL ingestion | `POST .../from-url` is refused at submission for non-http(s) schemes, credentials, length over 2048, or literal private/reserved hosts (no job created). The fetcher service re-checks every socket its Python process opens at connect time against the address actually dialed — covering DNS re-resolution and mid-download redirects — and holds only `FETCH_API_KEY`, publishes no port, and sits on an internal `fetch` network with the cpu worker as its only peer; a yt-dlp JS-execution subprocess is outside that in-process guard, but the egress-only network means no path reaches a postgres, Temporal, API, or engine. Residual risks: the fetcher's own redirects legitimately egress on the egress network (firewall private ranges there if you want belt and braces), and a transient site failure that yt-dlp phrases as "unavailable" surfaces as permanent `media_unavailable` (not retried) |
 
 ## Testing without a GPU
 
-The default suite (`uv run pytest`) runs on CPU only and downloads no model. It uses an in-memory engine that speaks the `http-stt-v1` contract (`tests/fakes/engine.py`), SQLite for repositories and API tests, real FFmpeg for media tests, and a local Temporal dev server for the workflow tests. That server's CLI is downloaded once on first use. `-m postgres` runs the migration and repository suite against a real PostgreSQL. The engine project has its own tests with a stub model and an opt-in real-model test. Results of each run are recorded in [baseline-status.md](baseline-status.md).
+The default suite (`uv run pytest`) runs on CPU only and downloads no model. It uses an in-memory engine that speaks the `http-stt-v1` contract (`tests/fakes/engine.py`), a fake fetcher speaking the fetcher contract (`tests/fakes/fetcher.py`) so URL tests open no sockets, SQLite for repositories and API tests, real FFmpeg for media tests, and a local Temporal dev server for the workflow tests. That server's CLI is downloaded once on first use. `-m postgres` runs the migration and repository suite against a real PostgreSQL. The engine project has its own tests with a stub model and an opt-in real-model test, as does the fetcher project. Results of each run are recorded in [baseline-status.md](baseline-status.md).

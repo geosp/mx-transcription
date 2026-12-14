@@ -11,6 +11,7 @@ model (SQLite here) -> artifacts -> API.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -28,18 +29,27 @@ from mx_transcription.api.app import create_app
 from mx_transcription.api.services import Services, TemporalGateway
 from mx_transcription.config import Settings
 from mx_transcription.workers import workflows
+from mx_transcription.workers.cpu_activities import FETCHER_HEADROOM_BYTES
 from mx_transcription.workers.cpu_main import build_cpu_worker
 from mx_transcription.workers.stt_main import build_stt_worker
-from tests.conftest import AUTH
+from tests.conftest import AUTH, make_settings
 from tests.fakes.engine import FakeEngine
+from tests.fakes.fetcher import KEY, URL, FakeFetcher, small_wav
 from tests.media import requires_ffmpeg, sine
 from tests.pipeline import activities
 
 pytestmark = [pytest.mark.temporal, requires_ffmpeg]
 BASE = "/api/v1/transcriptions"
+MEDIA_URL = "https://media.example.com/clip.wav"
 FAST_RETRY = RetryPolicy(
     maximum_attempts=6, initial_interval=timedelta(milliseconds=100), backoff_coefficient=1.0
 )
+
+
+@pytest.fixture
+def settings(tmp_path: Path) -> Settings:
+    # A URL-enabled deployment; upload tests are unaffected by the extra settings.
+    return make_settings(tmp_path, fetcher_url=URL, fetch_api_key=KEY)
 
 
 @asynccontextmanager
@@ -48,11 +58,12 @@ async def stack(
     services: Services,
     engine: FakeEngine,
     *,
+    fetcher: FakeFetcher | None = None,
     sandboxed: bool = True,
     stt_activities: Any = None,
 ) -> AsyncIterator[tuple[httpx.AsyncClient, WorkflowEnvironment]]:
     async with await WorkflowEnvironment.start_local() as env:
-        cpu, stt = activities(services, settings, engine)
+        cpu, stt = activities(services, settings, engine, fetcher)
         options: dict[str, Any] = (
             {} if sandboxed else {"workflow_runner": UnsandboxedWorkflowRunner()}
         )
@@ -84,6 +95,29 @@ async def submit(api: httpx.AsyncClient, content: bytes, **fields: str) -> str:
     )
     assert response.status_code == 202, response.text
     return str(response.json()["id"])
+
+
+async def submit_url(api: httpx.AsyncClient, url: str = MEDIA_URL) -> str:
+    response = await api.post(f"{BASE}/from-url", json={"url": url}, headers=AUTH)
+    assert response.status_code == 202, response.text
+    return str(response.json()["id"])
+
+
+async def follow(
+    api: httpx.AsyncClient, job_id: str, timeout: float = 60
+) -> tuple[Any, list[tuple[str, float]]]:
+    """Poll to a terminal status, collecting each observed (stage, progress) change."""
+    trace: list[tuple[str, float]] = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        job = (await api.get(f"{BASE}/{job_id}", headers=AUTH)).json()
+        entry = (job["stage"], job["progress"])
+        if not trace or trace[-1] != entry:
+            trace.append(entry)
+        if job["status"] in {"complete", "failed", "cancelled"}:
+            return job, trace
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"job {job_id} stayed {job['status']}")
 
 
 @pytest.fixture
@@ -203,3 +237,118 @@ async def test_cancel_during_transcription(
         assert description.status is not None and description.status.name == "CANCELED"
         assert (await api.get(f"{BASE}/{job_id}/transcript", headers=AUTH)).status_code == 409
     assert fake_engine.calls == []  # the engine request was abandoned mid-flight
+
+
+# -- URL ingestion ------------------------------------------------------------------------
+
+
+async def test_url_job_downloads_then_completes(
+    settings: Settings, services: Services, fake_engine: FakeEngine, fake_fetcher: FakeFetcher
+) -> None:
+    fake_fetcher.chunk_delay = 0.15  # stream slowly enough for the polling trace
+    async with stack(settings, services, fake_engine, fetcher=fake_fetcher) as (api, env):
+        job_id = await submit_url(api)
+        job, trace = await follow(api, job_id)
+        assert await env.client.get_workflow_handle(f"transcription-{job_id}").result() == (
+            "complete"
+        )
+    assert job["status"] == "complete", job
+    assert job["source"]["url"] == MEDIA_URL
+    assert job["source"]["filename"] == "clip.wav"
+    assert job["source"]["sha256"] == hashlib.sha256(fake_fetcher.media).hexdigest()
+    assert job["source"]["size_bytes"] == len(fake_fetcher.media)
+    call = fake_fetcher.calls[0]
+    assert call["url"] == MEDIA_URL
+    # The core writer (at max_upload_bytes) is the authoritative cap, so the fetcher is
+    # asked for a little more headroom to keep its post-200 abort from deciding "too large".
+    assert call["max_bytes"] == settings.max_upload_bytes + FETCHER_HEADROOM_BYTES
+    assert call["max_duration_seconds"] == settings.max_media_duration_sec
+    # `downloading` runs first and progress never moves backward (D5).
+    stages = [stage for stage, _ in trace]
+    assert stages.index("downloading") < stages.index("preparing")
+    progresses = [progress for _, progress in trace]
+    assert progresses == sorted(progresses)
+
+
+async def test_download_failure_reports_media_unavailable_without_retry(
+    settings: Settings, services: Services, fake_engine: FakeEngine, fake_fetcher: FakeFetcher
+) -> None:
+    fake_fetcher.code = "unavailable"
+    async with stack(settings, services, fake_engine, fetcher=fake_fetcher) as (api, _):
+        job = await wait_for(api, await submit_url(api), {"complete", "failed"})
+    assert job["status"] == "failed" and job["error"]["code"] == "media_unavailable"
+    assert job["stage"] == "downloading"  # the fetch itself failed, not preparation
+    assert len(fake_fetcher.calls) == 1  # a definitive refusal is not retried
+    assert job["source"]["sha256"] is None and job["source"]["filename"] is None
+    assert fake_engine.calls == []
+
+
+async def test_fetch_outage_is_retried_then_succeeds(
+    settings: Settings,
+    services: Services,
+    fake_engine: FakeEngine,
+    fake_fetcher: FakeFetcher,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(workflows, "FETCH_RETRY", FAST_RETRY)
+    fake_fetcher.fail_times = 2
+    async with stack(settings, services, fake_engine, fetcher=fake_fetcher, sandboxed=False) as (
+        api,
+        _,
+    ):
+        job = await wait_for(api, await submit_url(api), {"complete", "failed"})
+    assert job["status"] == "complete" and len(fake_fetcher.calls) == 3
+
+
+async def test_persistent_fetch_outage_fails_after_the_bounded_retries(
+    settings: Settings, services: Services, fake_engine: FakeEngine, fake_fetcher: FakeFetcher
+) -> None:
+    """R9's other half: a fetcher that stays down fails after the production 3 attempts.
+
+    The success-retry test overrides `FETCH_RETRY` to 6 attempts for speed and stops at 2
+    failures, so the real 3-attempt bound and the stays-down failure were never exercised.
+    """
+    fake_fetcher.fail_times = 99  # never comes back within the attempt budget
+    async with stack(settings, services, fake_engine, fetcher=fake_fetcher, sandboxed=False) as (
+        api,
+        _,
+    ):
+        job = await wait_for(api, await submit_url(api), {"complete", "failed"})
+    assert job["status"] == "failed" and job["error"]["code"] == "media_unavailable"
+    assert job["stage"] == "downloading"
+    assert len(fake_fetcher.calls) == workflows.FETCH_RETRY.maximum_attempts
+
+
+async def test_oversized_download_fails_job_and_stores_nothing(
+    settings: Settings, services: Services, fake_engine: FakeEngine, fake_fetcher: FakeFetcher
+) -> None:
+    fake_fetcher.media = small_wav() + b"\x00" * (6 * 1024 * 1024)  # over max_upload_bytes
+    async with stack(settings, services, fake_engine, fetcher=fake_fetcher) as (api, _):
+        job = await wait_for(api, await submit_url(api), {"complete", "failed"})
+    assert job["status"] == "failed" and job["error"]["code"] == "media_too_large"
+    assert job["stage"] == "downloading" and len(fake_fetcher.calls) == 1
+    assert job["source"]["sha256"] is None
+    assert list(services.store.staging_dir.iterdir()) == []  # the partial file is gone
+
+
+async def test_cancel_during_download(
+    settings: Settings, services: Services, fake_engine: FakeEngine, fake_fetcher: FakeFetcher
+) -> None:
+    # Streams under the byte cap at ~4.7 MiB, slowly enough to cancel mid-download.
+    fake_fetcher.media = small_wav() + b"\x00" * (70 * 64 * 1024)
+    fake_fetcher.chunk_delay = 0.2
+    async with stack(settings, services, fake_engine, fetcher=fake_fetcher) as (api, _):
+        job_id = await submit_url(api)
+        await wait_for(api, job_id, {"running"})
+        deadline = time.monotonic() + 30
+        while (await api.get(f"{BASE}/{job_id}", headers=AUTH)).json()["stage"] != "downloading":
+            if time.monotonic() > deadline:
+                raise AssertionError("never reached the downloading stage")
+            await asyncio.sleep(0.05)
+        assert (await api.post(f"{BASE}/{job_id}/cancel", headers=AUTH)).status_code == 202
+        job = await wait_for(api, job_id, {"cancelled", "complete", "failed"}, timeout=30)
+    assert job["status"] == "cancelled" and job["cancel_requested"] is True
+    assert job["source"]["sha256"] is None  # nothing durable was committed
+    stored = await services.jobs.get(job_id)
+    assert stored is not None and stored.source_key is None
+    assert list(services.store.staging_dir.iterdir()) == []  # the partial file is gone

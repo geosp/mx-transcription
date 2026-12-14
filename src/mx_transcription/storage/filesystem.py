@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import os
 import shutil
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -28,6 +29,12 @@ from mx_transcription.storage.keys import check_key
 
 STAGING_DIRNAME = ".staging"
 
+# A staging temp file older than this was left by a worker that died without cleanup
+# (SIGKILL / OOM-kill / node loss skip the in-process discard), since a live download is
+# bounded by the fetch wall-time cap. Well above the longest legitimate write, so a boot
+# sweep never races an in-flight download on a shared volume.
+STAGING_SWEEP_MAX_AGE_SEC = 6 * 60 * 60
+
 
 class FilesystemArtifactStore:
     def __init__(self, root: Path) -> None:
@@ -37,6 +44,30 @@ class FilesystemArtifactStore:
     def prepare(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         self._staging.mkdir(parents=True, exist_ok=True)
+        self.sweep_stale_staging()
+
+    def sweep_stale_staging(self, max_age_sec: float = STAGING_SWEEP_MAX_AGE_SEC) -> int:
+        """Delete staging temp files older than `max_age_sec`; return how many went.
+
+        Called at every service boot (`prepare`), reclaiming the multi-gigabyte temp files
+        a hard-killed fetch/download cannot clean up itself (the in-process `finally` and
+        `except BaseException` never run under `SIGKILL`).
+        """
+        now = time.time()
+        removed = 0
+        try:
+            entries = list(self._staging.iterdir())
+        except FileNotFoundError:
+            return 0
+        for path in entries:
+            try:
+                if not path.is_file() or now - path.stat().st_mtime <= max_age_sec:
+                    continue
+                path.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                continue
+        return removed
 
     @property
     def staging_dir(self) -> Path:

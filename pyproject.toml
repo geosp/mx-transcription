@@ -38,7 +38,7 @@ module-name = "mx_transcription"
 
 [tool.ruff]
 line-length = 100
-extend-exclude = ["engines"]
+extend-exclude = ["engines", "fetchers"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM"]

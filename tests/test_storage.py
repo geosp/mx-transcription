@@ -8,6 +8,8 @@ checked `sanitize_filename`, `calculate_checksum` and `generate_file_path`.
 from __future__ import annotations
 
 import hashlib
+import os
+import time
 from pathlib import Path
 
 import pytest
@@ -17,10 +19,11 @@ from mx_transcription.storage.files import (
     UnsafePathError,
     UploadRejectedError,
     UploadTooLargeError,
+    reserve_temp_path,
     safe_resolve_under,
     sha256_file,
 )
-from mx_transcription.storage.filesystem import FilesystemArtifactStore
+from mx_transcription.storage.filesystem import STAGING_SWEEP_MAX_AGE_SEC, FilesystemArtifactStore
 from mx_transcription.storage.keys import (
     artifact_key,
     check_key,
@@ -28,9 +31,17 @@ from mx_transcription.storage.keys import (
     normalized_audio_key,
     sanitize_filename,
     source_key,
+    source_object_key,
 )
 
 JOB = "0123456789abcdef0123456789abcdef"
+
+
+def test_source_object_key_is_per_attempt() -> None:
+    # Each fetch attempt writes its own object path, so a timed-out zombie and its
+    # higher retry never share a path; the `set_source` fence decides which key the row keeps.
+    assert source_object_key(JOB, 1) == f"jobs/{JOB}/source/1"
+    assert source_object_key(JOB, 7) == f"jobs/{JOB}/source/7"
 
 
 @pytest.mark.parametrize(
@@ -132,3 +143,28 @@ async def test_filesystem_store_round_trip(tmp_path: Path) -> None:
     with pytest.raises(UnsafePathError):
         await store.read_bytes("../../etc/passwd")
     await store.check_writable()
+
+
+async def test_sweep_removes_only_stale_staging_files(tmp_path: Path) -> None:
+    store = FilesystemArtifactStore(tmp_path / "storage")
+    store.prepare()
+    stale = reserve_temp_path(store.staging_dir, prefix=".upload-", suffix=".part")
+    stale.write_bytes(b"left by a hard-killed worker")
+    os.utime(stale, (time.time() - STAGING_SWEEP_MAX_AGE_SEC - 60,) * 2)
+    in_flight = reserve_temp_path(store.staging_dir, prefix=".upload-", suffix=".part")
+    in_flight.write_bytes(b"a download still running elsewhere")
+    assert store.sweep_stale_staging() == 1
+    assert not stale.exists() and in_flight.exists()
+
+
+def test_prepare_sweeps_orphans_at_boot(tmp_path: Path) -> None:
+    # A worker that died mid-download (SIGKILL skips in-process cleanup) leaves a temp file
+    # behind; the next service boot's prepare() must reclaim it so the volume cannot fill.
+    root = tmp_path / "storage"
+    first = FilesystemArtifactStore(root)
+    first.prepare()
+    orphan = reserve_temp_path(first.staging_dir, prefix=".upload-", suffix=".part")
+    orphan.write_bytes(b"x")
+    os.utime(orphan, (0, 0))  # ancient mtime
+    FilesystemArtifactStore(root).prepare()
+    assert not orphan.exists()

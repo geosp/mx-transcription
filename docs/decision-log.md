@@ -71,3 +71,10 @@ Significant decisions made while establishing the baseline, newest last. Each re
 
 **Decision.** Workers cap the SDK's heartbeat throttle at 5 s.
 **Why.** An async activity learns of a cancellation only from a heartbeat reply. With a 60 s `heartbeat_timeout`, the SDK otherwise sends heartbeats only every 48 s, so cancelling a long engine call took most of a minute. The workflow test caught this.
+
+## D14. URL ingestion through a separate yt-dlp fetcher service
+
+**Decision.** `POST /api/v1/transcriptions/from-url` defers downloading to a new fetcher service (`fetchers/yt-dlp`: own project, own lock, own image, like the engine). Only the cpu worker can reach it, over an internal `fetch` network; the fetcher holds no secret but `FETCH_API_KEY` and its only egress is that network. The SSRF guard runs in the fetcher at connect time, checking the address actually dialed for the page URL and every media URL it selects.
+**Why.** yt-dlp is a large, fast-churning dependency that must never enter the core workers (the dependency-isolation test keeps it out); a separate image keeps blast radius small. A connect-time guard is the only check that also covers DNS re-resolution and mid-download redirects, which submit-time screening of the URL cannot.
+**Rejected.** yt-dlp inside the cpu worker (dependency bloat, no isolation); submit-time URL screening only (DNS can rebind later, redirects reopen sockets); fetching from the API process (it holds every secret and must keep no egress role).
+**Consequence.** Deployments without `FETCHER_URL` refuse URL submissions with `409 ingestion_disabled`; progress gains the `downloading` stage (0–0.05). Plan: [plans/2026-12-13-url-ingestion/plan.md](plans/2026-12-13-url-ingestion/plan.md).

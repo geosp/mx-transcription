@@ -19,6 +19,7 @@ STT_TASK_QUEUE = "transcription-stt"
 
 TRANSCRIPTION_WORKFLOW = "TranscriptionWorkflow"
 MARK_JOB_ACTIVITY = "mark_job"
+FETCH_MEDIA_ACTIVITY = "fetch_media"
 PREPARE_MEDIA_ACTIVITY = "prepare_media"
 TRANSCRIBE_AUDIO_ACTIVITY = "transcribe_audio"
 FINALIZE_TRANSCRIPT_ACTIVITY = "finalize_transcript"
@@ -39,6 +40,16 @@ class TranscriptionInput:
     word_timestamps: bool = False
     options: dict[str, Any] = field(default_factory=dict)
     formats: list[str] = field(default_factory=lambda: ["json", "txt", "srt", "vtt"])
+    # Set only for URL jobs; old upload histories never carry it, so they replay unchanged.
+    source_url: str | None = None
+    # Wall clock the fetch activity must stay inside; from FETCH_TIMEOUT_SEC at submit.
+    fetch_wall_timeout_sec: float = 1800.0
+
+
+@dataclass
+class FetchMediaInput:
+    job_id: str
+    url: str
 
 
 @dataclass

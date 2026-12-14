@@ -1,4 +1,4 @@
-# mx-transcription self-hosted stack. See docs/getting-started.md and docs/deployment.md.
+# mx-transcription self-hosted stack. See docs/getting-started.md.
 #
 #   cp deploy/.env.example deploy/.env      # then set the secrets it lists
 #   docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
@@ -8,10 +8,13 @@
 # authentication of their own here, so they bind to 127.0.0.1 unless INFRA_BIND_ADDRESS
 # says otherwise. The engine publishes no port at all.
 #
-# Networks: `inference` is internal (no route to the outside world). Only the engine, the
-# transcription worker and the API (for health and capability checks) join it. The engine
+# Networks: `inference` and `fetch` are internal (no route to the outside world on their
+# own). Only the engine, the transcription worker and the API (for health and capability
+# checks) join `inference`; only the cpu worker and the fetcher join `fetch`. The engine
 # loads its model from the `engine-models` volume, which the one-shot `engine-fetch`
 # service fills once from Hugging Face, so the engine itself never needs network egress.
+# URL ingestion is off until FETCHER_URL is set in the environment file (docs/getting-
+# started.md); the fetcher shares `egress` with the model fetcher and nothing else.
 name: mx-transcription
 
 x-app-environment: &app-environment
@@ -25,6 +28,11 @@ x-app-environment: &app-environment
   STT_FASTER_WHISPER_API_KEY: ${ENGINE_API_KEY:?set ENGINE_API_KEY in deploy/.env}
   MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
   MAX_MEDIA_DURATION_SEC: ${MAX_MEDIA_DURATION_SEC:-21600}
+  # URL ingestion (optional): unset FETCHER_URL keeps the feature off.
+  FETCHER_URL: ${FETCHER_URL:-}
+  FETCH_API_KEY: ${FETCH_API_KEY:-}
+  FETCH_TIMEOUT_SEC: ${FETCH_TIMEOUT_SEC:-1800}
+  URL_INGESTION_ENABLED: ${URL_INGESTION_ENABLED:-}
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
   LOG_FORMAT: ${LOG_FORMAT:-json}
 
@@ -160,7 +168,7 @@ services:
     environment: *app-environment
     volumes:
       - storage-data:/data/storage
-    networks: [backend]
+    networks: [backend, fetch]
     restart: unless-stopped
 
   stt-worker:
@@ -219,11 +227,37 @@ services:
     networks: [inference]
     restart: unless-stopped
 
+  # Downloads media URLs for URL ingestion (docs/getting-started.md). No host port; the
+  # cpu worker reaches it only over the internal `fetch` network. Its only secret is
+  # FETCH_API_KEY. The connect-time address guard refuses private/resolved targets even
+  # on the `egress` network; see fetchers/yt-dlp/README.md.
+  fetcher:
+    build:
+      context: ../fetchers/yt-dlp
+    image: mx-transcription/yt-dlp-fetcher:${MX_TRANSCRIPTION_TAG:-local}
+    environment:
+      FETCH_API_KEY: ${FETCH_API_KEY:-}
+      FETCH_TIMEOUT_SEC: ${FETCH_TIMEOUT_SEC:-1800}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8192/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks: [egress, fetch]
+    restart: unless-stopped
+
 networks:
   backend: {}
   inference:
     internal: true
   egress: {}
+  fetch:
+    internal: true
 
 volumes:
   postgres-data:

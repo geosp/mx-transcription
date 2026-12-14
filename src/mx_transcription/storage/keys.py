@@ -64,6 +64,17 @@ def source_key(job_id: str, filename: str) -> str:
     return f"{job_prefix(job_id)}source/{sanitize_filename(filename)}"
 
 
+def source_object_key(job_id: str, attempt: int) -> str:
+    """The source-object key a given `fetch_media` attempt writes.
+
+    Keyed by Temporal's attempt number so concurrent attempts (e.g. a timed-out zombie
+    and its higher-numbered retry) never write the same object path. Whichever attempt
+    wins the `set_source` fence owns the recorded key; a losing attempt removes its own
+    object, and the recorded key always resolves to the bytes its own `put_file` wrote.
+    """
+    return f"{job_prefix(job_id)}source/{attempt}"
+
+
 def normalized_audio_key(job_id: str) -> str:
     return f"{job_prefix(job_id)}work/{NORMALIZED_AUDIO_NAME}"
 

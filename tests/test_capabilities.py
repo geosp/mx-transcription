@@ -71,3 +71,15 @@ def test_settings_reject_unknown_or_disabled_default(tmp_path: Path) -> None:
         Settings().check_api_auth()
     Settings(allow_unauthenticated=True).check_api_auth()
     assert "api_key" not in repr(settings) and "a, b" not in repr(settings)
+
+
+def test_url_ingestion_flag_follows_the_fetcher(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings(api_key="k").url_ingestion_ready is False  # no fetcher: off by default
+    assert Settings(api_key="k", fetcher_url="http://fetcher:8192").url_ingestion_ready
+    disabled = Settings(api_key="k", fetcher_url="http://f", url_ingestion_enabled=False)
+    assert disabled.url_ingestion_ready is False
+    assert Settings(api_key="k", url_ingestion_enabled=True).url_ingestion_ready is False
+    assert Settings(api_key="k", fetcher_url="  ").url_ingestion_ready is False
+    # An empty env value (what compose passes for unset optionals) means unset (D7).
+    monkeypatch.setenv("URL_INGESTION_ENABLED", "")
+    assert Settings(api_key="k").url_ingestion_enabled is None

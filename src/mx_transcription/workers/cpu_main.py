@@ -25,6 +25,7 @@ from mx_transcription.persistence.repositories import (
 )
 from mx_transcription.storage.filesystem import FilesystemArtifactStore
 from mx_transcription.workers.cpu_activities import CpuActivities
+from mx_transcription.workers.fetch_client import FetchClient
 from mx_transcription.workers.types import CPU_TASK_QUEUE
 from mx_transcription.workers.workflows import TranscriptionWorkflow
 
@@ -36,7 +37,12 @@ MAX_CONCURRENT_CPU_ACTIVITIES = 4
 
 
 def cpu_activity_list(activities: CpuActivities) -> list[Callable[..., Any]]:
-    return [activities.mark_job, activities.prepare_media, activities.finalize_transcript]
+    return [
+        activities.mark_job,
+        activities.fetch_media,
+        activities.prepare_media,
+        activities.finalize_transcript,
+    ]
 
 
 def build_cpu_worker(
@@ -63,6 +69,15 @@ def build_cpu_worker(
 def build_cpu_activities(settings: Settings, sessions: Any) -> CpuActivities:
     store = FilesystemArtifactStore(settings.storage_root)
     store.prepare()
+    fetcher = (
+        FetchClient(
+            settings.fetcher_url,
+            settings.fetch_api_key or None,
+            timeout_sec=settings.fetch_timeout_sec,
+        )
+        if settings.fetcher_url
+        else None
+    )
     return CpuActivities(
         jobs=JobRepository(sessions),
         segments=SegmentRepository(sessions),
@@ -71,6 +86,8 @@ def build_cpu_activities(settings: Settings, sessions: Any) -> CpuActivities:
         max_media_duration_sec=settings.max_media_duration_sec,
         ffprobe_timeout_sec=settings.ffprobe_timeout_sec,
         ffmpeg_timeout_sec=settings.ffmpeg_timeout_sec,
+        fetcher=fetcher,
+        max_upload_bytes=settings.max_upload_bytes,
     )
 
 

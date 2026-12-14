@@ -7,10 +7,12 @@ can share it.
                      \\-> failed
                      \\-> cancelled
 
-`running` moves through the stages `preparing` (probe and normalize), `transcribing`
-(the engine call) and `finalizing` (canonical transcript and artifacts). Progress is
-one number from 0 to 1: each stage owns a slice, and the transcribing slice advances
-with the engine's progress events when it sends them.
+`running` moves through the stages `downloading` (URL jobs only: fetch the media),
+`preparing` (probe and normalize), `transcribing` (the engine call) and `finalizing`
+(canonical transcript and artifacts). Progress is one number from 0 to 1: each stage
+owns a slice, and the transcribing slice advances with the engine's progress events
+when it sends them. A job is in one stage at a time, so the `downloading` and
+`preparing` slices may share their start without ambiguity.
 """
 
 from __future__ import annotations
@@ -21,10 +23,11 @@ JobStatus = Literal["queued", "running", "complete", "failed", "cancelled"]
 ACTIVE_STATUSES: tuple[JobStatus, ...] = ("queued", "running")
 TERMINAL_STATUSES: tuple[JobStatus, ...] = ("complete", "failed", "cancelled")
 
-JobStage = Literal["queued", "preparing", "transcribing", "finalizing", "done"]
+JobStage = Literal["queued", "downloading", "preparing", "transcribing", "finalizing", "done"]
 
 STAGE_PROGRESS: dict[str, tuple[float, float]] = {
     "queued": (0.0, 0.0),
+    "downloading": (0.0, 0.05),
     "preparing": (0.0, 0.1),
     "transcribing": (0.1, 0.9),
     "finalizing": (0.9, 1.0),
@@ -35,6 +38,8 @@ STAGE_PROGRESS: dict[str, tuple[float, float]] = {
 JobErrorCode = Literal[
     "media_invalid",
     "media_too_long",
+    "media_unavailable",
+    "media_too_large",
     "engine_unavailable",
     "engine_rejected",
     "engine_timeout",

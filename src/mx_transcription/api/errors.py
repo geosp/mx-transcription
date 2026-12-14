@@ -32,6 +32,7 @@ class ErrorCode(StrEnum):
     JOB_ACTIVE = "job_active"
     IDEMPOTENCY_CONFLICT = "idempotency_conflict"
     CONFIG_CONFLICT = "config_conflict"
+    INGESTION_DISABLED = "ingestion_disabled"
     ENGINE_UNAVAILABLE = "engine_unavailable"
     WORKFLOW_UNAVAILABLE = "workflow_unavailable"
     NOT_READY = "not_ready"
@@ -51,6 +52,7 @@ ERROR_STATUS: dict[ErrorCode, int] = {
     ErrorCode.JOB_ACTIVE: status.HTTP_409_CONFLICT,
     ErrorCode.IDEMPOTENCY_CONFLICT: status.HTTP_409_CONFLICT,
     ErrorCode.CONFIG_CONFLICT: status.HTTP_409_CONFLICT,
+    ErrorCode.INGESTION_DISABLED: status.HTTP_409_CONFLICT,
     ErrorCode.ENGINE_UNAVAILABLE: status.HTTP_503_SERVICE_UNAVAILABLE,
     ErrorCode.WORKFLOW_UNAVAILABLE: status.HTTP_503_SERVICE_UNAVAILABLE,
     ErrorCode.NOT_READY: status.HTTP_503_SERVICE_UNAVAILABLE,

@@ -72,6 +72,10 @@ async def test_job_lifecycle(pg_sessions: Any) -> None:
     await suite.run_job_lifecycle(pg_sessions)
 
 
+async def test_url_source_fields(pg_sessions: Any) -> None:
+    await suite.run_url_source_fields(pg_sessions)
+
+
 async def test_idempotency_key_is_unique(pg_sessions: Any) -> None:
     await suite.run_idempotency(pg_sessions)
 
