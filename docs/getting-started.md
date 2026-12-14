@@ -40,6 +40,14 @@ uv run pytest                                   # stub model, no download
 SPEECH_SAMPLE=/path/to/speech.mp3 uv run pytest -m real_model   # downloads the tiny model (~75 MB)
 ```
 
+The fetcher is one too, and its tests need no external network (they serve media from a local HTTP server):
+
+```bash
+cd fetchers/yt-dlp
+uv sync
+uv run pytest
+```
+
 After changing any route or model, regenerate the committed contract (a test fails otherwise):
 
 ```bash
@@ -91,9 +99,10 @@ MXT_URL=http://127.0.0.1:8020 MXT_API_KEY=$API_KEY python3 scripts/smoke_test.py
 | Service | Image | Host port (default) | Networks |
 | --- | --- | --- | --- |
 | `api` | `mx-transcription/api` | `127.0.0.1:8020` | backend, inference |
-| `cpu-worker` | `mx-transcription/cpu-worker` | none | backend |
+| `cpu-worker` | `mx-transcription/cpu-worker` | none | backend, fetch |
 | `stt-worker` | `mx-transcription/stt-worker` | none | backend, inference |
 | `faster-whisper` | `mx-transcription/faster-whisper` | none | inference (internal) |
+| `fetcher` | `mx-transcription/yt-dlp-fetcher` | none | egress, fetch (internal) |
 | `engine-fetch` (one-shot) | same | none | egress |
 | `migrate` (one-shot) | `mx-transcription/api` | none | backend |
 | `postgres` | `postgres:16` | `127.0.0.1:5442` | backend |
@@ -119,12 +128,45 @@ Every setting is an environment variable (see `deploy/.env.example` and `src/mx_
 | `STT_FASTER_WHISPER_URL`, `STT_FASTER_WHISPER_API_KEY` | set by Compose | Engine address and key (environment only) |
 | `STT_REQUEST_TIMEOUT_SEC` | 14400 | Bound on one engine call |
 | `STT_MAX_CONCURRENT` | 2 | Concurrent engine calls per transcription worker |
+| `FETCHER_URL` | empty | Fetcher address (e.g. `http://fetcher:8192`); empty means `POST /from-url` answers 409 `ingestion_disabled` |
+| `FETCH_API_KEY` | empty | Bearer key shared by the CPU worker and the fetcher. The fetcher disables downloads when the key is empty. |
+| `FETCH_TIMEOUT_SEC` | 1800 | Wall-time limit per fetcher request, including extraction and streaming |
+| `URL_INGESTION_ENABLED` | unset | `false` disables URL ingestion even with a fetcher configured; empty follows `FETCHER_URL` |
 | `CORS_ORIGINS` | empty | Browser origins; empty disables CORS |
 | `LOG_LEVEL`, `LOG_FORMAT` | `INFO`, `json` in Compose | |
 | `FASTER_WHISPER_MODEL` | `small` | `tiny`, `base`, `small`, `medium`, `large-v3`, `*.en`, or a Hugging Face id |
 | `FASTER_WHISPER_DEVICE`, `FASTER_WHISPER_COMPUTE_TYPE` | `cpu`, `int8` | |
 
 Changing `FASTER_WHISPER_MODEL` makes `engine-fetch` download the new model on the next `up`. Each transcript records the model and its Hugging Face revision.
+
+### URL ingestion
+
+`POST /api/v1/transcriptions/from-url` lets a client submit a media link instead of a file; the cpu worker downloads it through the isolated yt-dlp fetcher (details in [api.md](api.md#submitting-a-url)). The feature is off until you opt in:
+
+1. In `deploy/.env` set `FETCHER_URL=http://fetcher:8192` and a shared `FETCH_API_KEY` (generate one as the other secrets), then `docker compose ... up -d --build`.
+2. Confirm: `GET /api/v1/capabilities` reports `url_ingestion.enabled: true`, and
+
+   ```bash
+   curl -s -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+     -d '{"url": "https://your.example.org/talk.mp3"}' \
+     http://127.0.0.1:8020/api/v1/transcriptions/from-url
+   ```
+
+   (a real public media URL) returns 202 and the job runs `downloading` → `preparing` → … → `complete`.
+
+The fetcher holds no secret but `FETCH_API_KEY`, and only the cpu worker can reach it. Operators can confirm the topology — from the fetcher container, no core service should be reachable:
+
+```bash
+docker exec mx-transcription-fetcher-1 python -c "
+import socket
+for host, port in [('postgres',5432),('temporal',7233),('api',8000),('faster-whisper',8191)]:
+    try:
+        socket.create_connection((host,port),timeout=2); print(host,'REACHABLE (unexpected)')
+    except Exception as exc:
+        print(host,'not reachable:',type(exc).__name__)"
+```
+
+For belt and braces, host firewalls can also block private ranges on the `mx-transcription_egress` network. **Rolling back** to a build without URL ingestion: drain or cancel running URL jobs first (`stage: "downloading"` in `GET /api/v1/transcriptions?status=running`), because older workers cannot run the fetch step.
 
 ### GPU (untested)
 

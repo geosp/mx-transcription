@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import timedelta
 from typing import Any
 
@@ -25,6 +26,7 @@ from mx_transcription.persistence.repositories import (
 )
 from mx_transcription.storage.filesystem import FilesystemArtifactStore
 from mx_transcription.workers.cpu_activities import CpuActivities
+from mx_transcription.workers.fetch_client import FetchClient
 from mx_transcription.workers.types import CPU_TASK_QUEUE
 from mx_transcription.workers.workflows import TranscriptionWorkflow
 
@@ -36,7 +38,12 @@ MAX_CONCURRENT_CPU_ACTIVITIES = 4
 
 
 def cpu_activity_list(activities: CpuActivities) -> list[Callable[..., Any]]:
-    return [activities.mark_job, activities.prepare_media, activities.finalize_transcript]
+    return [
+        activities.mark_job,
+        activities.fetch_media,
+        activities.prepare_media,
+        activities.finalize_transcript,
+    ]
 
 
 def build_cpu_worker(
@@ -63,6 +70,15 @@ def build_cpu_worker(
 def build_cpu_activities(settings: Settings, sessions: Any) -> CpuActivities:
     store = FilesystemArtifactStore(settings.storage_root)
     store.prepare()
+    fetcher = (
+        FetchClient(
+            settings.fetcher_url,
+            settings.fetch_api_key or None,
+            timeout_sec=settings.fetch_timeout_sec,
+        )
+        if settings.fetcher_url
+        else None
+    )
     return CpuActivities(
         jobs=JobRepository(sessions),
         segments=SegmentRepository(sessions),
@@ -71,18 +87,36 @@ def build_cpu_activities(settings: Settings, sessions: Any) -> CpuActivities:
         max_media_duration_sec=settings.max_media_duration_sec,
         ffprobe_timeout_sec=settings.ffprobe_timeout_sec,
         ffmpeg_timeout_sec=settings.ffmpeg_timeout_sec,
+        fetcher=fetcher,
+        max_upload_bytes=settings.max_upload_bytes,
     )
+
+
+async def _recover_sources(activities: CpuActivities) -> None:
+    while True:
+        try:
+            await activities.reclaim_terminal_sources()
+        except Exception:
+            logger.exception("could not reclaim abandoned URL source objects")
+        await asyncio.sleep(3600)
 
 
 async def run() -> None:
     settings = get_settings()
     engine = create_engine(settings.database_url)
     client = await Client.connect(settings.temporal_address, namespace=settings.temporal_namespace)
-    worker = build_cpu_worker(client, build_cpu_activities(settings, session_factory(engine)))
+    activities = build_cpu_activities(settings, session_factory(engine))
+    worker = build_cpu_worker(client, activities)
+    recovery = asyncio.create_task(_recover_sources(activities))
     logger.info("polling task queue %r at %s", CPU_TASK_QUEUE, settings.temporal_address)
     try:
         await worker.run()
     finally:
+        recovery.cancel()
+        with suppress(asyncio.CancelledError):
+            await recovery
+        if activities.fetcher is not None:
+            await activities.fetcher.close()
         await engine.dispose()
 
 

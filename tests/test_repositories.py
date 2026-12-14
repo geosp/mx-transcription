@@ -125,8 +125,102 @@ async def run_engine_config(sessions: Any) -> None:
     assert again.revision == edited.revision
 
 
+async def run_url_source_fields(sessions: Any) -> None:
+    """A URL job starts with null source columns and learns them via `set_source`."""
+    jobs = JobRepository(sessions)
+    job = await jobs.create(
+        job_values(
+            source_filename=None,
+            source_content_type=None,
+            source_size=None,
+            source_sha256=None,
+            source_key=None,
+            source_url="https://example.com/a.mp3",
+        )
+    )
+    assert job.source_url == "https://example.com/a.mp3"
+    assert (job.source_filename, job.source_size, job.source_sha256, job.source_key) == (
+        None, None, None, None
+    )  # fmt: skip
+    assert await jobs.set_source(
+        job.id,
+        attempt=1,
+        filename="a.mp3",
+        content_type="audio/mpeg",
+        size=12,
+        sha256="s" * 64,
+        key=f"jobs/{job.id}/source/1",
+    )
+    landed = await jobs.get(job.id)
+    assert landed is not None and landed.source_filename == "a.mp3"
+    assert landed.source_size == 12 and landed.source_content_type == "audio/mpeg"
+    assert landed.source_key is not None and landed.source_key.endswith("source/1")
+    assert landed.source_attempt == 1
+
+    # The attempt fence: a higher attempt may supersede a committed source; a lower
+    # (zombie) one may never overwrite it (issue #3, M6).
+    assert await jobs.set_source(
+        job.id, attempt=2, filename="c.mp3", content_type="audio/mpeg",
+        size=99, sha256="c" * 64, key=f"jobs/{job.id}/source/2",
+    )  # fmt: skip
+    assert not await jobs.set_source(
+        job.id, attempt=1, filename="d.mp3", content_type=None,
+        size=1, sha256="d" * 64, key=f"jobs/{job.id}/source/1",
+    )  # fmt: skip
+    superseded = await jobs.get(job.id)
+    assert superseded is not None and superseded.source_key.endswith("source/2")
+    assert superseded.source_attempt == 2 and superseded.source_filename == "c.mp3"
+
+    assert await jobs.mark(job.id, "complete", stage="done", progress=1.0)
+    assert not await jobs.set_source(job.id, attempt=3, filename="b.mp3", content_type=None,
+                                     size=1, sha256="x", key="k")  # fmt: skip
+    await jobs.delete(job.id)
+
+
 async def test_job_lifecycle(sessions: Any) -> None:
     await run_job_lifecycle(sessions)
+
+
+async def test_url_source_fields(sessions: Any) -> None:
+    await run_url_source_fields(sessions)
+
+
+async def test_set_progress_respects_the_attempt_fence(sessions: Any) -> None:
+    """A `fetch_media` progress write fenced to its attempt is dropped once a higher attempt
+    has committed the source, so a lingering zombie cannot regress stage/progress (D5)."""
+    jobs = JobRepository(sessions)
+    job = await jobs.create(
+        job_values(
+            source_filename=None, source_content_type=None, source_size=None,
+            source_sha256=None, source_key=None, source_url="https://example.com/a.mp3",
+        )
+    )  # fmt: skip
+    assert await jobs.set_progress(job.id, stage="downloading", progress=0.02, attempt=1)
+    assert (await jobs.get(job.id)).stage == "downloading"
+
+    # A higher attempt commits the source, setting source_attempt=2.
+    assert await jobs.set_source(
+        job.id,
+        attempt=2,
+        filename="c.mp3",
+        content_type="audio/mpeg",
+        size=9,
+        sha256="c" * 64,
+        key=f"jobs/{job.id}/source/2",
+    )
+
+    # The lower (zombie) attempt's progress write is refused and leaves the row untouched.
+    assert not await jobs.set_progress(job.id, stage="downloading", progress=0.0, attempt=1)
+    after = await jobs.get(job.id)
+    assert after is not None and after.stage == "downloading" and after.progress == 0.02
+
+    # The committing attempt (equal) and a future higher attempt may still write; an unfenced
+    # write is never gated by the attempt fence.
+    assert await jobs.set_progress(job.id, stage="downloading", progress=0.04, attempt=2)
+    assert await jobs.set_progress(job.id, stage="downloading", progress=0.05, attempt=3)
+    assert await jobs.set_progress(job.id, stage="preparing", progress=0.1)
+    assert (await jobs.get(job.id)).stage == "preparing"
+    await jobs.delete(job.id)
 
 
 async def test_idempotency_key_is_unique(sessions: Any) -> None:

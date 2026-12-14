@@ -91,6 +91,12 @@ class UploadLimits(BaseModel):
     extensions: list[str]
 
 
+class UrlIngestionLimits(BaseModel):
+    enabled: bool
+    max_bytes: int
+    max_duration_seconds: float
+
+
 class Capabilities(BaseModel):
     api_version: str
     version: str
@@ -100,6 +106,7 @@ class Capabilities(BaseModel):
     default_engine: str
     artifact_formats: list[str]
     upload: UploadLimits
+    url_ingestion: UrlIngestionLimits
 
 
 def create_app(settings: Settings | None = None, *, services: Services | None = None) -> FastAPI:
@@ -202,6 +209,11 @@ def create_app(settings: Settings | None = None, *, services: Services | None = 
                 max_bytes=current.max_upload_bytes,
                 max_duration_seconds=current.max_media_duration_sec,
                 extensions=list(ALLOWED_EXTENSIONS),
+            ),
+            url_ingestion=UrlIngestionLimits(
+                enabled=current.url_ingestion_ready,
+                max_bytes=current.max_upload_bytes,
+                max_duration_seconds=current.max_media_duration_sec,
             ),
         )
 

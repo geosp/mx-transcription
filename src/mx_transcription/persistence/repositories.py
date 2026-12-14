@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import delete, func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -64,11 +64,13 @@ class JobRecord(_Record):
     idempotency_key: str | None
     request_fingerprint: str
     submitted_by: str | None
-    source_filename: str
+    source_url: str | None
+    source_filename: str | None
     source_content_type: str | None
-    source_size: int
-    source_sha256: str
-    source_key: str
+    source_size: int | None
+    source_sha256: str | None
+    source_key: str | None
+    source_attempt: int | None
     media: dict[str, Any] | None
     result: dict[str, Any] | None
     error_code: str | None
@@ -192,10 +194,26 @@ class JobRepository:
             rows = (await session.execute(query)).scalars().all()
             return [JobRecord.model_validate(r) for r in rows]
 
-    async def _update(self, job_id: str, values: dict[str, Any], *, only_if_active: bool) -> bool:
+    async def _update(
+        self,
+        job_id: str,
+        values: dict[str, Any],
+        *,
+        only_if_active: bool,
+        fence_attempt: int | None = None,
+    ) -> bool:
         stmt = update(TranscriptionJob).where(TranscriptionJob.id == job_id)
         if only_if_active:
             stmt = stmt.where(TranscriptionJob.status.in_(ACTIVE_STATUSES))
+        if fence_attempt is not None:
+            # A progress write may land only while no higher attempt has already committed
+            # the source, so a timed-out zombie cannot drag stage/progress backward.
+            stmt = stmt.where(
+                or_(
+                    TranscriptionJob.source_attempt.is_(None),
+                    TranscriptionJob.source_attempt <= fence_attempt,
+                )
+            )
         async with self.sessions() as session:
             result = await session.execute(stmt.values(**values, **_bump()))
             await session.commit()
@@ -227,19 +245,118 @@ class JobRepository:
             values["error_code"] = error_code
         if error_message is not None:
             values["error_message"] = error_message[:MAX_ERROR_CHARS]
+        if status == "cancelled":
+            # A cancellation delivered during publication may find a fully committed source.
+            # Serialize cancellation with set_source on the same row and drop its artifact.
+            stmt = (
+                update(TranscriptionJob)
+                .where(
+                    TranscriptionJob.id == job_id,
+                    TranscriptionJob.status.in_(ACTIVE_STATUSES),
+                    TranscriptionJob.source_url.is_not(None),
+                    TranscriptionJob.stage == "downloading",
+                )
+                .values(
+                    **values,
+                    **_bump(),
+                    source_filename=None,
+                    source_content_type=None,
+                    source_size=None,
+                    source_sha256=None,
+                    source_key=None,
+                    source_attempt=None,
+                )
+            )
+            async with self.sessions.begin() as session:
+                if (
+                    await session.execute(stmt.returning(TranscriptionJob.id))
+                ).scalar_one_or_none():
+                    await session.execute(
+                        delete(Artifact).where(Artifact.job_id == job_id, Artifact.kind == "source")
+                    )
+                    return True
         return await self._update(job_id, values, only_if_active=True)
 
     async def set_progress(
-        self, job_id: str, *, stage: str, progress: float, detail: dict[str, Any] | None = None
+        self,
+        job_id: str,
+        *,
+        stage: str,
+        progress: float,
+        detail: dict[str, Any] | None = None,
+        attempt: int | None = None,
     ) -> bool:
+        # `attempt` fences a `fetch_media` progress write to its own attempt so a lingering
+        # lower (zombie) attempt cannot regress stage/progress after a higher attempt advanced.
         return await self._update(
             job_id,
             {"stage": stage, "progress": progress, "progress_detail": detail},
             only_if_active=True,
+            fence_attempt=attempt,
         )
 
     async def set_media(self, job_id: str, media: dict[str, Any]) -> bool:
         return await self._update(job_id, {"media": media}, only_if_active=True)
+
+    async def set_source(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        filename: str,
+        content_type: str | None,
+        size: int,
+        sha256: str,
+        key: str,
+    ) -> bool:
+        """Record the downloaded source, fenced to the committing attempt (URL jobs).
+
+        True when this attempt won the commit — the job is still active and no higher
+        attempt has already claimed the source — and the fields were written; False when
+        the job left the active state or a higher attempt already owns it, so a stale
+        (zombie) retry can never overwrite a committed source's bytes or provenance.
+        """
+        stmt = (
+            update(TranscriptionJob)
+            .where(TranscriptionJob.id == job_id)
+            .where(TranscriptionJob.status.in_(ACTIVE_STATUSES))
+            .where(
+                or_(
+                    TranscriptionJob.source_attempt.is_(None),
+                    TranscriptionJob.source_attempt <= attempt,
+                )
+            )
+            .values(
+                source_filename=filename,
+                source_content_type=content_type,
+                source_size=size,
+                source_sha256=sha256,
+                source_key=key,
+                source_attempt=attempt,
+                **_bump(),
+            )
+        )
+        async with self.sessions.begin() as session:
+            if (
+                await session.execute(stmt.returning(TranscriptionJob.id))
+            ).scalar_one_or_none() is None:
+                return False
+            await session.execute(
+                delete(Artifact).where(Artifact.job_id == job_id, Artifact.kind == "source")
+            )
+            session.add(
+                Artifact(
+                    job_id=job_id,
+                    kind="source",
+                    format=filename.rsplit(".", 1)[-1].lower()[:16],
+                    storage_key=key,
+                    content_type=content_type or "application/octet-stream",
+                    size_bytes=size,
+                    sha256=sha256,
+                    created_at=utcnow(),
+                )
+            )
+            return True
 
     async def set_result(self, job_id: str, result: dict[str, Any]) -> bool:
         return await self._update(job_id, {"result": result}, only_if_active=True)

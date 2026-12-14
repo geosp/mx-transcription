@@ -20,6 +20,7 @@ This guide is for developers of clients of mx-transcription: applications, autom
 | 409 | `job_active` | Delete of a running job | Cancel first |
 | 409 | `idempotency_conflict` | `Idempotency-Key` reused for a different request | Use a new key |
 | 409 | `config_conflict` | Concurrent engine configuration edits | Retry |
+| 409 | `ingestion_disabled` | `POST /from-url` on a deployment without a fetcher | Upload the file instead |
 | 413 | `payload_too_large` | Upload over the limit | Use a smaller file |
 | 422 | `validation_error` | Bad field, unknown engine, malformed body | Fix the request |
 | 422 | `unsupported_media` | Wrong extension, leading bytes or file name | Send a supported audio or video file |
@@ -50,9 +51,27 @@ curl -s -H "Authorization: Bearer $API_KEY" \
 
 The reply is `202` with the job and a `Location` header. With an `Idempotency-Key`, sending the same request again (same file, same fields) returns the original job with `200` and `Idempotent-Replayed: true`. This makes a submission safe to retry after a lost reply or a timeout. The same key with a different request is `409 idempotency_conflict`. Keys are kept for the life of the job.
 
+### Submitting a URL
+
+`POST /api/v1/transcriptions/from-url` takes a JSON body — the same fields as the upload form with `url` in place of `file` — and downloads the media itself before preparing. It is served only when the deployment has a fetcher configured (`GET /api/v1/capabilities` → `url_ingestion.enabled`); otherwise it answers `409 ingestion_disabled`.
+
+```bash
+curl -s -H "Authorization: Bearer $API_KEY" \
+  -H "Idempotency-Key: talk-42" \
+  -H "Content-Type: application/json" \
+  -d '{"url": "https://example.org/talk.mp3", "language": "es"}' \
+  http://127.0.0.1:8020/api/v1/transcriptions/from-url
+```
+
+The URL must be http(s), at most 2048 characters, carry no credentials, and not name a literal private or reserved address; anything else is `422 validation_error` and creates no job. Where the link resolves is checked again at download time by the fetcher, so a URL that passes here can still fail later with `error.code = "media_unavailable"`. The new job reports `stage: "downloading"` (progress 0–0.05) before `preparing`; `source.url` echoes the submitted link, and `source.filename/sha256/size_bytes/content_type` stay `null` until the download lands. Byte and duration limits are the same as for uploads (`url_ingestion` in `/api/v1/capabilities`); over them the job fails with `media_too_large` or `media_too_long`.
+
+The fetcher selects a direct HTTP(S) media representation. Playlists, live streams, and sources available only as segmented streams fail with `media_unavailable`. The worker retries temporary origin failures within its three-attempt limit.
+
+The same idempotency key, normalized URL, and options replay the original job. Normalization lowercases the scheme and host, keeps the query, and drops the fragment. Reusing the key for a different request returns `409 idempotency_conflict`. If workflow startup cannot be confirmed, the response is `503 workflow_unavailable` with a `Location` header. Retry with the same key to confirm or resume starting that job.
+
 ## Following a job
 
-A job moves `queued` → `running` → `complete` | `failed` | `cancelled`. While running, `stage` is `preparing`, `transcribing` or `finalizing`. `progress` runs from 0 to 1, and in the transcribing stage `progress_detail` has `processed_seconds` and `total_seconds` from the engine.
+A job moves `queued` → `running` → `complete` | `failed` | `cancelled`. While running, `stage` is `downloading` (URL submissions only, 0–0.05 of `progress`), `preparing`, `transcribing` or `finalizing`. `progress` runs from 0 to 1, and in the transcribing stage `progress_detail` has `processed_seconds` and `total_seconds` from the engine.
 
 **Polling.** `GET /api/v1/transcriptions/{id}` returns the current job. A job whose workflow has died is reported `failed` with `error.code = "workflow_lost"` instead of staying `running` forever.
 
@@ -81,7 +100,7 @@ data: {"id": "...", "status": "complete", ...}
 
 A bounded wait, the pattern mx-tts-mcp uses, is: read the job, follow `/events` until a terminal status or your deadline, and fall back to polling `GET` if the stream fails.
 
-**Failure codes** in `error.code`: `media_invalid`, `media_too_long`, `engine_unavailable` (after retries), `engine_rejected`, `engine_timeout`, `engine_invalid_response`, `transcript_invalid`, `workflow_lost`, `internal_error`.
+**Failure codes** in `error.code`: `media_invalid`, `media_too_long`, `media_unavailable` (URL fetch refused or gone), `media_too_large`, `engine_unavailable` (after retries), `engine_rejected`, `engine_timeout`, `engine_invalid_response`, `transcript_invalid`, `workflow_lost`, `internal_error`.
 
 **Cancel and delete.** `POST .../cancel` returns 202 with `cancel_requested: true`; the job becomes `cancelled` once its running step stops. Cancellation is best effort: a job whose last step is already finishing may still complete. `DELETE /api/v1/transcriptions/{id}` removes a finished job and all of its files (204), and is 409 `job_active` while the job runs.
 
@@ -104,7 +123,7 @@ Results stay available until the job is deleted; nothing expires on its own.
 
 | Route | Returns |
 | --- | --- |
-| `GET /api/v1/capabilities` | API and schema versions, installed/enabled/default engines, artifact formats, upload limits and extensions |
+| `GET /api/v1/capabilities` | API and schema versions, installed/enabled/default engines, artifact formats, upload limits and extensions, and the `url_ingestion` block (`enabled`, byte and duration limits) |
 | `GET /api/v1/engines` | Each installed engine: `state` (`running`, `unavailable`, `disabled`), served `model` and `model_version`, and `capabilities` with `capabilities_source` (`engine` when reported live by the running model, `declared` while unreachable) |
 | `GET /api/v1/engines/{name}` | One engine |
 | `PATCH /api/v1/engines` | Admin key: `{"enabled_engines": [...], "default_engine": "..."}`, applied atomically |

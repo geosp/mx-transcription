@@ -84,11 +84,17 @@ class TranscriptionJob(Base):
     request_fingerprint: Mapped[str] = mapped_column(String(64))
     submitted_by: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
-    source_filename: Mapped[str] = mapped_column(String(255))
+    # For upload jobs these are filled at submit; URL jobs learn them when the
+    # download lands, so they stay null until `fetch_media` records the source.
+    source_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    source_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
     source_content_type: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    source_size: Mapped[int] = mapped_column(BigInteger)
-    source_sha256: Mapped[str] = mapped_column(String(64))
-    source_key: Mapped[str] = mapped_column(String(512))
+    source_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    source_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    source_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # Which `fetch_media` attempt committed the source; a fence so a timed-out zombie
+    # attempt can't overwrite a committed source's bytes or provenance (issue #3, M6).
+    source_attempt: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     media: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True)
     result: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True)

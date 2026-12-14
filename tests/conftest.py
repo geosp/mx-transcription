@@ -26,6 +26,7 @@ from mx_transcription.storage.filesystem import FilesystemArtifactStore
 from mx_transcription.transcription.registry import build_provider
 from tests.fakes import engine as fake_engine_module
 from tests.fakes.engine import FakeEngine
+from tests.fakes.fetcher import FakeFetcher
 from tests.fakes.workflows import RecordingGateway
 
 API_KEY = "test-key"
@@ -76,6 +77,11 @@ def store(settings: Settings) -> FilesystemArtifactStore:
 @pytest.fixture
 def fake_engine() -> FakeEngine:
     return FakeEngine()
+
+
+@pytest.fixture
+def fake_fetcher() -> FakeFetcher:
+    return FakeFetcher()
 
 
 @pytest.fixture

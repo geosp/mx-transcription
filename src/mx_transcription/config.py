@@ -42,7 +42,9 @@ def dedupe(names: list[str]) -> list[str]:
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(extra="ignore", frozen=True)
+    # env_ignore_empty: compose passes unset optional settings as ""; treat them as
+    # unset so defaults apply instead of failing bool/int parsing (URL ingestion flags).
+    model_config = SettingsConfigDict(extra="ignore", frozen=True, env_ignore_empty=True)
 
     database_url: str = Field(
         default="postgresql+asyncpg://mx_transcription@localhost:5442/mx_transcription",
@@ -74,6 +76,13 @@ class Settings(BaseSettings):
 
     ffmpeg_timeout_sec: float = Field(default=1800.0, gt=0)
     ffprobe_timeout_sec: float = Field(default=60.0, gt=0)
+
+    # URL ingestion. The fetcher URL and its key are environment-only, like engine URLs.
+    # FETCHER_URL unset or URL_INGESTION_ENABLED=false disables the feature.
+    fetcher_url: str = Field(default="", repr=False)
+    fetch_api_key: str = Field(default="", repr=False)
+    fetch_timeout_sec: float = Field(default=1800.0, gt=0)
+    url_ingestion_enabled: bool | None = None
 
     log_level: str = "INFO"
     log_format: str = "text"
@@ -124,6 +133,13 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return split_csv(self.cors_origins)
+
+    @property
+    def url_ingestion_ready(self) -> bool:
+        """URL submission is accepted: a fetcher is configured and nothing disabled it."""
+        if self.url_ingestion_enabled is False:
+            return False
+        return bool(self.fetcher_url.strip())
 
     def check_api_auth(self) -> None:
         """Refuse to serve the API without a key unless development mode is explicit."""

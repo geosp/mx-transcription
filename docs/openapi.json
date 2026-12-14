@@ -567,6 +567,109 @@
         }
       }
     },
+    "/api/v1/transcriptions/from-url": {
+      "post": {
+        "tags": [
+          "transcriptions"
+        ],
+        "summary": "Submit a media URL for transcription",
+        "description": "JSON body with a media link; the backend downloads it through its isolated fetcher service before preparing. Bad URLs (scheme, credentials, length, literal private IP) are 422 and create no job. The same `Idempotency-Key` and URL return the original job with 200 and `Idempotent-Replayed: true`; the key with a different URL is 409. Without a configured fetcher this is 409 `ingestion_disabled`.",
+        "operationId": "submit_transcription_from_url_api_v1_transcriptions_from_url_post",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Client-chosen key that makes retries of this request safe.",
+              "title": "Idempotency-Key"
+            },
+            "description": "Client-chosen key that makes retries of this request safe."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FromUrlIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TranscriptionJobOut"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Idempotent replay of an earlier identical request"
+          },
+          "422": {
+            "description": "Validation error; Unsupported capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ErrorResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Ingestion disabled; Engine disabled; Idempotency conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Engine unavailable; Workflow unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/transcriptions/{job_id}": {
       "get": {
         "tags": [
@@ -1297,6 +1400,9 @@
           },
           "upload": {
             "$ref": "#/components/schemas/UploadLimits"
+          },
+          "url_ingestion": {
+            "$ref": "#/components/schemas/UrlIngestionLimits"
           }
         },
         "type": "object",
@@ -1308,7 +1414,8 @@
           "enabled_engines",
           "default_engine",
           "artifact_formats",
-          "upload"
+          "upload",
+          "url_ingestion"
         ],
         "title": "Capabilities"
       },
@@ -1567,6 +1674,7 @@
           "job_active",
           "idempotency_conflict",
           "config_conflict",
+          "ingestion_disabled",
           "engine_unavailable",
           "workflow_unavailable",
           "not_ready"
@@ -1589,6 +1697,74 @@
           "code"
         ],
         "title": "ErrorResponse"
+      },
+      "FromUrlIn": {
+        "properties": {
+          "url": {
+            "type": "string",
+            "title": "Url"
+          },
+          "engine": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Engine"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Language"
+          },
+          "word_timestamps": {
+            "type": "boolean",
+            "title": "Word Timestamps",
+            "default": false
+          },
+          "formats": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Formats"
+          },
+          "options": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Options"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "title": "FromUrlIn",
+        "description": "JSON body of `POST /from-url`; same fields as the upload form minus the file."
       },
       "HTTPValidationError": {
         "properties": {
@@ -1887,7 +2063,14 @@
       "SourceOut": {
         "properties": {
           "filename": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Filename"
           },
           "content_type": {
@@ -1902,11 +2085,25 @@
             "title": "Content Type"
           },
           "size_bytes": {
-            "type": "integer",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Size Bytes"
           },
           "sha256": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Sha256"
           },
           "duration_seconds": {
@@ -1931,6 +2128,17 @@
               }
             ],
             "title": "Has Video"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
           }
         },
         "type": "object",
@@ -2034,7 +2242,7 @@
           "stage": {
             "type": "string",
             "title": "Stage",
-            "description": "`queued`, `preparing`, `transcribing`, `finalizing`, `done`."
+            "description": "`queued`, `downloading`, `preparing`, `transcribing`, `finalizing`, `done`."
           },
           "progress": {
             "type": "number",
@@ -2203,6 +2411,29 @@
           "extensions"
         ],
         "title": "UploadLimits"
+      },
+      "UrlIngestionLimits": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "max_bytes": {
+            "type": "integer",
+            "title": "Max Bytes"
+          },
+          "max_duration_seconds": {
+            "type": "number",
+            "title": "Max Duration Seconds"
+          }
+        },
+        "type": "object",
+        "required": [
+          "enabled",
+          "max_bytes",
+          "max_duration_seconds"
+        ],
+        "title": "UrlIngestionLimits"
       },
       "ValidationError": {
         "properties": {

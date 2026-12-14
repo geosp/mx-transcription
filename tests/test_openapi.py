@@ -24,6 +24,7 @@ def test_contract_covers_the_baseline_operations() -> None:
         ("/api/v1/engines", "get"), ("/api/v1/engines", "patch"),
         ("/api/v1/engines/{name}", "get"),
         ("/api/v1/transcriptions", "post"), ("/api/v1/transcriptions", "get"),
+        ("/api/v1/transcriptions/from-url", "post"),
         ("/api/v1/transcriptions/{job_id}", "get"),
         ("/api/v1/transcriptions/{job_id}", "delete"),
         ("/api/v1/transcriptions/{job_id}/cancel", "post"),
