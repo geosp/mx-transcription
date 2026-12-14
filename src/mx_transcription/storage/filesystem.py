@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import os
 import shutil
+import stat
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -25,7 +26,7 @@ from mx_transcription.storage.files import (
     safe_resolve_under,
     sha256_file,
 )
-from mx_transcription.storage.keys import check_key
+from mx_transcription.storage.keys import check_job_id, check_key, source_object_key
 
 STAGING_DIRNAME = ".staging"
 
@@ -56,22 +57,27 @@ class FilesystemArtifactStore:
         now = time.time()
         removed = 0
         try:
-            entries = list(self._staging.iterdir())
+            directory = os.open(self._staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except FileNotFoundError:
             return 0
-        for path in entries:
-            try:
-                if not path.is_file() or now - path.stat().st_mtime <= max_age_sec:
+        try:
+            for name in os.listdir(directory):
+                try:
+                    entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    if stat.S_ISREG(entry.st_mode) and now - entry.st_mtime > max_age_sec:
+                        os.unlink(name, dir_fd=directory)
+                        removed += 1
+                except FileNotFoundError:
                     continue
-                path.unlink(missing_ok=True)
-                removed += 1
-            except OSError:
-                continue
+        finally:
+            os.close(directory)
         return removed
 
     @property
     def staging_dir(self) -> Path:
         self._staging.mkdir(parents=True, exist_ok=True)
+        if self._staging.is_symlink():
+            raise ValueError("staging directory must not be a symbolic link")
         return self._staging
 
     def _path(self, key: str) -> Path:
@@ -128,7 +134,10 @@ class FilesystemArtifactStore:
 
         def remove() -> int:
             if target.is_file():
-                target.unlink()
+                try:
+                    target.unlink()
+                except FileNotFoundError:
+                    return 0
                 return 1
             if not target.is_dir():
                 return 0
@@ -137,6 +146,35 @@ class FilesystemArtifactStore:
             return count
 
         return await asyncio.to_thread(remove)
+
+    def source_attempt_objects(self, job_id: str | None = None) -> dict[str, list[str]]:
+        """Snapshot numeric fetch-attempt objects only. Upload filenames have extensions."""
+        jobs = self.root / "jobs"
+        if jobs.is_symlink() or not jobs.is_dir():
+            return {}
+        dirs = [jobs / check_job_id(job_id)] if job_id else jobs.iterdir()
+        objects: dict[str, list[str]] = {}
+        for directory in dirs:
+            source = directory / "source"
+            if directory.is_symlink() or source.is_symlink() or not source.is_dir():
+                continue
+            try:
+                check_job_id(directory.name)
+                keys = [
+                    source_object_key(directory.name, int(p.name))
+                    for p in source.iterdir()
+                    if p.name.isascii()
+                    and p.name.isdecimal()
+                    and len(p.name) <= 10
+                    and not p.name.startswith("0")
+                    and not p.is_symlink()
+                    and p.is_file()
+                ]
+            except (ValueError, FileNotFoundError):
+                continue
+            if keys:
+                objects[directory.name] = keys
+        return objects
 
     async def check_writable(self) -> None:
         def probe() -> None:

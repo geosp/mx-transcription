@@ -65,7 +65,9 @@ curl -s -H "Authorization: Bearer $API_KEY" \
 
 The URL must be http(s), at most 2048 characters, carry no credentials, and not name a literal private or reserved address; anything else is `422 validation_error` and creates no job. Where the link resolves is checked again at download time by the fetcher, so a URL that passes here can still fail later with `error.code = "media_unavailable"`. The new job reports `stage: "downloading"` (progress 0–0.05) before `preparing`; `source.url` echoes the submitted link, and `source.filename/sha256/size_bytes/content_type` stay `null` until the download lands. Byte and duration limits are the same as for uploads (`url_ingestion` in `/api/v1/capabilities`); over them the job fails with `media_too_large` or `media_too_long`.
 
-Idempotency works the same way, with the request identified by the **normalized** URL (scheme and host lowercased, fragment dropped, query kept) instead of the file hash: the same key and the same normalized URL replay the original job; the key with a different URL or fields is `409 idempotency_conflict`.
+The fetcher selects a direct HTTP(S) media representation. Playlists, live streams, and sources available only as segmented streams fail with `media_unavailable`. The worker retries temporary origin failures within its three-attempt limit.
+
+The same idempotency key, normalized URL, and options replay the original job. Normalization lowercases the scheme and host, keeps the query, and drops the fragment. Reusing the key for a different request returns `409 idempotency_conflict`. If workflow startup cannot be confirmed, the response is `503 workflow_unavailable` with a `Location` header. Retry with the same key to confirm or resume starting that job.
 
 ## Following a job
 

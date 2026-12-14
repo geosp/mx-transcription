@@ -18,15 +18,19 @@ import argparse
 import asyncio
 import hmac
 import logging
+import math
 import os
-from collections.abc import AsyncIterator
-from typing import Any, Protocol
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.responses import Response
+from starlette.types import Receive, Scope, Send
 
-from mx_fetcher_yt_dlp.backend import FetchError, MediaHead, YtDlpBackend
-from mx_fetcher_yt_dlp.guard import install_guard
+from mx_fetcher_yt_dlp.backend import FetchError, MediaHead
+from mx_fetcher_yt_dlp.process import fetch_process
 
 logger = logging.getLogger(__name__)
 
@@ -43,15 +47,52 @@ _ERROR_STATUS: dict[str, int] = {
 }
 
 
-class MediaSource(Protocol):
-    def open(
-        self, url: str, *, max_bytes: int, max_duration_seconds: float
-    ) -> tuple[MediaHead, Any]: ...
+FetchStream = AbstractAsyncContextManager[tuple[MediaHead, AsyncIterator[bytes]]]
+OpenFetch = Callable[[dict[str, Any]], FetchStream]
+
+
+class FetchResponse(Response):
+    def __init__(self, stream: FetchStream) -> None:
+        super().__init__()
+        self.stream = stream
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_stream() -> None:
+            started = False
+            try:
+                async with self.stream as (head, chunks):
+                    headers = {"x-filename": head.filename, "x-content-type": head.content_type}
+                    if head.duration_seconds is not None:
+                        headers["x-duration-seconds"] = str(head.duration_seconds)
+                    response = StreamingResponse(
+                        chunks, media_type=head.content_type, headers=headers
+                    )
+                    started = True
+                    await response.stream_response(send)
+            except FetchError as exc:
+                if started:
+                    raise
+                await _error(exc)(scope, receive, send)
+
+        async def watch_disconnect() -> None:
+            while (await receive())["type"] != "http.disconnect":
+                pass
+
+        streaming = asyncio.create_task(send_stream())
+        disconnected = asyncio.create_task(watch_disconnect())
+        try:
+            await asyncio.wait((streaming, disconnected), return_when=asyncio.FIRST_COMPLETED)
+            if streaming.done():
+                streaming.result()
+        finally:
+            streaming.cancel()
+            disconnected.cancel()
+            await asyncio.gather(streaming, disconnected, return_exceptions=True)
 
 
 def _check_auth(api_key: str | None, request: Request) -> None:
     if not api_key:
-        return
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "fetch API key is not configured")
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not hmac.compare_digest(
         token.strip().encode(), api_key.encode()
@@ -68,9 +109,7 @@ def _bad_request(detail: str) -> JSONResponse:
     return JSONResponse({"code": "unsupported_url", "detail": detail}, status_code=415)
 
 
-def create_app(
-    backend: MediaSource, *, api_key: str | None, timeout_sec: float = 1800.0
-) -> FastAPI:
+def create_app(open_fetch: OpenFetch, *, api_key: str | None) -> FastAPI:
     app = FastAPI(title="mx-fetcher-yt-dlp", version="0.1.0")
 
     @app.exception_handler(FetchError)
@@ -90,46 +129,32 @@ def create_app(
             raise
         except Exception:
             return _bad_request("invalid JSON body")
+        if not isinstance(body, dict):
+            return _bad_request("expected a JSON object")
         url = body.get("url")
         max_bytes = body.get("max_bytes")
         max_duration = body.get("max_duration_seconds")
         if not isinstance(url, str) or not url:
             return _bad_request("url required")
-        if not isinstance(max_bytes, int) or max_bytes <= 0:
+        if type(max_bytes) is not int or max_bytes <= 0:
             return _bad_request("max_bytes required")
-        if not isinstance(max_duration, (int, float)) or max_duration <= 0:
+        if (
+            not isinstance(max_duration, (int, float))
+            or isinstance(max_duration, bool)
+            or not 0 < max_duration < math.inf
+        ):
             return _bad_request("max_duration_seconds required")
-        try:
-            head, stream = await asyncio.to_thread(
-                backend.open, url, max_bytes=max_bytes, max_duration_seconds=float(max_duration)
+        return FetchResponse(
+            open_fetch(
+                {
+                    "url": url,
+                    "max_bytes": max_bytes,
+                    "max_duration_seconds": float(max_duration),
+                }
             )
-        except FetchError as exc:
-            return _error(exc)
-        headers = {"x-filename": head.filename, "x-content-type": head.content_type}
-        if head.duration_seconds is not None:
-            headers["x-duration-seconds"] = str(head.duration_seconds)
-        return StreamingResponse(_iter(stream), media_type=head.content_type, headers=headers)
+        )
 
     return app
-
-
-async def _iter(stream: Any) -> AsyncIterator[bytes]:
-    """Bridge a blocking iterator to async, checking the wall clock each chunk."""
-    loop = asyncio.get_running_loop()
-    iterator = iter(stream)
-    sentinel = object()
-
-    def next_chunk() -> Any:
-        try:
-            return next(iterator)
-        except StopIteration:
-            return sentinel
-
-    while True:
-        chunk = await loop.run_in_executor(None, next_chunk)
-        if chunk is sentinel:
-            return
-        yield chunk
 
 
 def main() -> None:
@@ -141,14 +166,19 @@ def main() -> None:
     args = parser.parse_args()
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
     allow_private = (os.environ.get("FETCHER_ALLOW_PRIVATE") or "").lower() in ("1", "true", "yes")
-    install_guard(allow_private=allow_private)
     if allow_private:
         logger.warning("FETCHER_ALLOW_PRIVATE is set: the address guard is DISABLED (tests only)")
     api_key = os.environ.get("FETCH_API_KEY") or None
     if api_key is None:
-        logger.warning("FETCH_API_KEY is not set: /v1/* is unauthenticated")
+        logger.warning("FETCH_API_KEY is not set: /v1/fetch is disabled")
     timeout_sec = float(os.environ.get("FETCH_TIMEOUT_SEC", "1800"))
-    app = create_app(YtDlpBackend(timeout_sec), api_key=api_key, timeout_sec=timeout_sec)
+    if not math.isfinite(timeout_sec) or timeout_sec <= 0:
+        parser.error("FETCH_TIMEOUT_SEC must be finite and positive")
+
+    def open_fetch(request: dict[str, Any]) -> FetchStream:
+        return fetch_process(request, timeout_sec, allow_private)
+
+    app = create_app(open_fetch, api_key=api_key)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 

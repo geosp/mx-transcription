@@ -8,12 +8,13 @@ exists so the ban stays true.
 ## Contract
 
 Bearer auth with `FETCH_API_KEY` on `POST /v1/fetch`; `GET /health` is unauthenticated
-for container health checks.
+for container health checks. Downloads are disabled when the key is empty.
 
 Request: `{"url": str, "max_bytes": int, "max_duration_seconds": float}`.
 
 Success: `200` streaming body — the best audio-only format, or a combined format only
-when there is none — with response headers:
+when there is none — with response headers. The fetcher supports direct HTTP(S) media representations and
+refuses sources available only as segmented HLS or DASH streams.
 
 | Header | Meaning |
 | --- | --- |
@@ -31,14 +32,13 @@ Failure: JSON `{"code": ...}` with one of the stable codes and its HTTP status:
 | `too_large` | 413 | Media exceeds `max_bytes` |
 | `too_long` | 413 | Reported duration exceeds `max_duration_seconds` |
 | `live_stream` | 415 | Live media, refused by design |
-| `timeout` | 504 | Wall-time cap `FETCH_TIMEOUT_SEC` hit |
+| `timeout` | 504 | Temporary origin failure or `FETCH_TIMEOUT_SEC` exceeded before streaming |
 
 ## Network guard
 
-Every connection this Python process opens goes through `guard.guarded_create_connection`:
-the hostname is resolved, **every** answer is checked against the refused ranges, and
-the socket then connects to an already-checked address — re-resolved DNS (rebinding) and
-mid-download redirects cannot bypass it. yt-dlp is configured with no cookies, no
+Each fetch runs in a separate process group with a wall-time limit. The Python socket
+guard checks the numeric address at connect time, including after DNS changes and redirects.
+The server terminates the fetch process group at the deadline or when the client disconnects. yt-dlp is configured with no cookies, no
 config files, no cache, no playlist processing and **no external downloader**, so
 FFmpeg never fetches anything itself. A yt-dlp JS-execution subprocess (Deno) can open
 its own socket outside this in-process guard, so the guard is layered with the container's

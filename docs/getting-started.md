@@ -129,8 +129,8 @@ Every setting is an environment variable (see `deploy/.env.example` and `src/mx_
 | `STT_REQUEST_TIMEOUT_SEC` | 14400 | Bound on one engine call |
 | `STT_MAX_CONCURRENT` | 2 | Concurrent engine calls per transcription worker |
 | `FETCHER_URL` | empty | Fetcher address (e.g. `http://fetcher:8192`); empty means `POST /from-url` answers 409 `ingestion_disabled` |
-| `FETCH_API_KEY` | empty | Bearer key shared by the cpu worker and the fetcher |
-| `FETCH_TIMEOUT_SEC` | 1800 | Wall-time bound on one URL download, enforced on both sides |
+| `FETCH_API_KEY` | empty | Bearer key shared by the CPU worker and the fetcher. The fetcher disables downloads when the key is empty. |
+| `FETCH_TIMEOUT_SEC` | 1800 | Wall-time limit per fetcher request, including extraction and streaming |
 | `URL_INGESTION_ENABLED` | unset | `false` disables URL ingestion even with a fetcher configured; empty follows `FETCHER_URL` |
 | `CORS_ORIGINS` | empty | Browser origins; empty disables CORS |
 | `LOG_LEVEL`, `LOG_FORMAT` | `INFO`, `json` in Compose | |

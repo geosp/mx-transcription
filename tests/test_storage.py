@@ -168,3 +168,17 @@ def test_prepare_sweeps_orphans_at_boot(tmp_path: Path) -> None:
     os.utime(orphan, (0, 0))  # ancient mtime
     FilesystemArtifactStore(root).prepare()
     assert not orphan.exists()
+
+
+def test_prepare_refuses_a_symlinked_staging_directory(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    old = outside / "keep.part"
+    old.write_bytes(b"keep")
+    os.utime(old, (1, 1))
+    root = tmp_path / "store"
+    root.mkdir()
+    (root / ".staging").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(OSError):
+        FilesystemArtifactStore(root).prepare()
+    assert old.read_bytes() == b"keep"

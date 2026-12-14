@@ -8,13 +8,22 @@ MCP or mx-knowledge.
 from __future__ import annotations
 
 import re
+import socket
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
+from urllib.error import HTTPError as StdHTTPError
+from urllib.parse import urlsplit
 
-from yt_dlp import YoutubeDL
-from yt_dlp.utils import DownloadError, sanitized_Request
+from yt_dlp import YoutubeDL  # type: ignore[import-untyped]
+from yt_dlp.networking import Request  # type: ignore[import-untyped]
+from yt_dlp.networking.exceptions import (  # type: ignore[import-untyped]
+    CertificateVerifyError,
+    HTTPError,
+    TransportError,
+)
+from yt_dlp.utils import DownloadError  # type: ignore[import-untyped]
 
 from mx_fetcher_yt_dlp.guard import RefusedAddressError, check_host
 
@@ -31,21 +40,6 @@ _EXT_MIME = {
 }  # fmt: skip
 _EXT_REMAP = {"m4s": "m4a"}  # DASH segment label for the same m4a container
 _CHUNK = 64 * 1024
-_UNAVAILABLE_HINTS = (
-    "private video",
-    "members-only",
-    "log in",
-    "login",
-    "authentication",
-    "account",
-    "not available",
-    "no longer",
-    "removed",
-    "geo",
-    "country",
-    "age",
-    "copyright",
-)
 
 
 class FetchError(Exception):
@@ -64,16 +58,57 @@ class MediaHead:
 
 
 def _safe_filename(title: str, ext: str) -> str:
-    base = re.sub(r"[^\w\-. ()\[\]]+", "_", title or "media").strip(" ._")[:120] or "media"
+    base = (
+        re.sub(r"[^\w\-. ()\[\]]+", "_", title or "media", flags=re.ASCII).strip(" ._")[:120]
+        or "media"
+    )
     base = base.replace("..", "_")
-    ext = _EXT_REMAP.get(ext.lower(), ext.lower())
+    ext = _EXT_REMAP.get(ext.lower().lstrip("."), ext.lower().lstrip("."))
     if not ext.startswith("."):
         ext = f".{ext}"
     return f"{base}{ext[:16]}"
 
 
 def _classify(exc: BaseException) -> FetchError:
+    pending = [exc]
+    seen: set[int] = set()
+    transient = False
+    while pending:
+        err = pending.pop()
+        if id(err) in seen:
+            continue
+        seen.add(id(err))
+        if isinstance(err, RefusedAddressError):
+            return FetchError("refused_address", "connection to a refused address")
+        if isinstance(err, (HTTPError, StdHTTPError)):
+            status = err.status
+            if isinstance(status, int) and (status >= 500 or status in (408, 429)):
+                return FetchError("timeout")
+            return FetchError("unavailable")
+        if isinstance(err, CertificateVerifyError):
+            return FetchError("unavailable", "certificate verification failed")
+        if isinstance(err, (TimeoutError, ConnectionError, TransportError)) or (
+            isinstance(err, socket.gaierror) and err.errno == socket.EAI_AGAIN
+        ):
+            transient = True
+        info = getattr(err, "exc_info", None)
+        for cause in (
+            err.__cause__,
+            err.__context__,
+            getattr(err, "cause", None),
+            getattr(err, "reason", None),
+            info[1] if info else None,
+        ):
+            if isinstance(cause, BaseException):
+                pending.append(cause)
     msg = str(exc).lower()
+    # Some extractors discard the exception chain when converting errors to DownloadError.
+    if transient or re.search(
+        r"http error (?:5[0-9]{2}|429|408)\b|connection (?:refused|reset)|timed out"
+        r"|temporary failure in name resolution",
+        msg,
+    ):
+        return FetchError("timeout", "temporary origin failure")
     if "unsupported url" in msg or "no formats" in msg or "not supported" in msg:
         return FetchError("unsupported_url", msg[:300])
     return FetchError("unavailable", msg[:300])
@@ -87,7 +122,7 @@ def _is_playlist(info: dict[str, Any]) -> bool:
     genuine playlist to refuse. Check the several forms yt-dlp uses so a version that sets
     `type` instead of `_type`, or returns a processed `entries` list, cannot slip through.
     """
-    if info.get("_type") == "playlist" or info.get("type") == "playlist":
+    if any(info.get(k) in ("playlist", "multi_video") for k in ("_type", "type")):
         return True
     entries = info.get("entries")
     return isinstance(entries, (list, tuple)) and len(entries) > 1
@@ -97,7 +132,7 @@ def _select_format(info: dict[str, Any]) -> dict[str, Any]:
     formats = [f for f in info.get("formats") or [] if f.get("url")]
     if not formats and info.get("url"):
         # Some yt-dlp versions put a direct file only on the info dict itself.
-        formats = [{"url": info["url"], "ext": info.get("ext") or "mp4"}]
+        formats = [info]
 
     def audio_only(fmt: dict[str, Any]) -> bool:
         vcodec = fmt.get("vcodec") or "none"
@@ -112,7 +147,19 @@ def _select_format(info: dict[str, Any]) -> dict[str, Any]:
             return True
         return audio_only(fmt) or (fmt.get("acodec") or "none") != "none"
 
-    pool = [f for f in formats if has_audio(f)]
+    def direct(fmt: dict[str, Any]) -> bool:
+        parts = urlsplit(fmt["url"])
+        return (
+            parts.scheme in ("http", "https")
+            and bool(parts.hostname)
+            and parts.username is None
+            and fmt.get("protocol", parts.scheme) in ("http", "https")
+            and not fmt.get("fragments")
+            and not parts.path.lower().endswith((".mpd", ".m3u8"))
+            and ("." + str(fmt.get("ext") or "mp4").lower() in _EXT_MIME or fmt.get("ext") == "m4s")
+        )
+
+    pool = [f for f in formats if direct(f) and has_audio(f)]
     candidates = [f for f in pool if audio_only(f)] or pool
 
     def rate(fmt: dict[str, Any]) -> float:
@@ -123,27 +170,48 @@ def _select_format(info: dict[str, Any]) -> dict[str, Any]:
     return max(candidates, key=rate)
 
 
+class SingleMediaDL(YoutubeDL):  # type: ignore[misc]
+    def process_ie_result(
+        self,
+        ie_result: dict[str, Any],
+        download: bool = True,
+        extra_info: dict[str, Any] | None = None,
+    ) -> Any:
+        if _is_playlist(ie_result):
+            raise FetchError("unsupported_url", "playlists are refused")
+        return super().process_ie_result(ie_result, download, extra_info)
+
+
 class YtDlpBackend:
     """Streams the best audio-only representation of one URL, with hard caps."""
 
-    def __init__(self, timeout_sec: float = 1800.0) -> None:
+    def __init__(self, timeout_sec: float = 1800.0, *, allow_private: bool = False) -> None:
         self.timeout_sec = timeout_sec
+        self.allow_private = allow_private
 
     def open(
         self, url: str, *, max_bytes: int, max_duration_seconds: float
     ) -> tuple[MediaHead, Iterator[bytes]]:
-        scheme = url.split(":", 1)[0].lower()
-        if scheme not in ("http", "https"):
-            raise FetchError("refused_address", f"scheme {scheme!r} is not allowed")
-        host = re.sub(r"^https?://", "", url).split("/", 1)[0].split("@")[-1].split(":")[0]
         try:
-            check_host(host)
-        except RefusedAddressError as exc:
-            raise FetchError("refused_address", str(exc)) from exc
+            parts = urlsplit(url)
+            if (
+                parts.scheme not in ("http", "https")
+                or not parts.hostname
+                or parts.username is not None
+            ):
+                raise FetchError("refused_address", "expected an HTTP(S) URL without credentials")
+            _ = parts.port
+            if not self.allow_private:
+                check_host(parts.hostname)
+        except (ValueError, RefusedAddressError) as exc:
+            raise FetchError("refused_address", "invalid or refused host") from exc
+        except TimeoutError as exc:
+            raise _classify(exc) from exc
 
         deadline = time.monotonic() + self.timeout_sec
         opts: dict[str, Any] = {
             "quiet": True,
+            "logtostderr": True,
             "no_warnings": True,
             # Take the single video from a watch+list URL; a genuine playlist still returns
             # a playlist object and is refused by `_is_playlist` below.
@@ -154,11 +222,12 @@ class YtDlpBackend:
             "simulate": True,
             "skip_download": True,
             "nocheckcertificate": False,
+            "proxy": "",
             "socket_timeout": 30,
             "http_headers": {"User-Agent": "mx-transcription-fetcher/0.1"},
         }
         try:
-            with YoutubeDL(opts) as ydl:
+            with SingleMediaDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False, process=True)
                 if info is None:
                     raise FetchError("unavailable", "site returned nothing")
@@ -178,7 +247,7 @@ class YtDlpBackend:
                     ),
                     duration_seconds=float(duration) if duration else None,
                 )
-                request = sanitized_Request(fmt["url"], headers=fmt.get("http_headers") or {})
+                request = Request(fmt["url"], headers=fmt.get("http_headers") or {})
                 try:
                     response = ydl.urlopen(request)
                 except Exception as exc:  # the media host may differ from the page host
@@ -189,9 +258,6 @@ class YtDlpBackend:
         except FetchError:
             raise
         except DownloadError as exc:
-            msg = str(exc).lower()
-            if any(hint in msg for hint in _UNAVAILABLE_HINTS):
-                raise FetchError("unavailable", msg[:300]) from exc
             raise _classify(exc) from exc
 
     @staticmethod

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import timedelta
 from typing import Any
 
@@ -91,15 +92,31 @@ def build_cpu_activities(settings: Settings, sessions: Any) -> CpuActivities:
     )
 
 
+async def _recover_sources(activities: CpuActivities) -> None:
+    while True:
+        try:
+            await activities.reclaim_terminal_sources()
+        except Exception:
+            logger.exception("could not reclaim abandoned URL source objects")
+        await asyncio.sleep(3600)
+
+
 async def run() -> None:
     settings = get_settings()
     engine = create_engine(settings.database_url)
     client = await Client.connect(settings.temporal_address, namespace=settings.temporal_namespace)
-    worker = build_cpu_worker(client, build_cpu_activities(settings, session_factory(engine)))
+    activities = build_cpu_activities(settings, session_factory(engine))
+    worker = build_cpu_worker(client, activities)
+    recovery = asyncio.create_task(_recover_sources(activities))
     logger.info("polling task queue %r at %s", CPU_TASK_QUEUE, settings.temporal_address)
     try:
         await worker.run()
     finally:
+        recovery.cancel()
+        with suppress(asyncio.CancelledError):
+            await recovery
+        if activities.fetcher is not None:
+            await activities.fetcher.close()
         await engine.dispose()
 
 

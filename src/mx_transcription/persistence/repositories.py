@@ -245,6 +245,36 @@ class JobRepository:
             values["error_code"] = error_code
         if error_message is not None:
             values["error_message"] = error_message[:MAX_ERROR_CHARS]
+        if status == "cancelled":
+            # A cancellation delivered during publication may find a fully committed source.
+            # Serialize cancellation with set_source on the same row and drop its artifact.
+            stmt = (
+                update(TranscriptionJob)
+                .where(
+                    TranscriptionJob.id == job_id,
+                    TranscriptionJob.status.in_(ACTIVE_STATUSES),
+                    TranscriptionJob.source_url.is_not(None),
+                    TranscriptionJob.stage == "downloading",
+                )
+                .values(
+                    **values,
+                    **_bump(),
+                    source_filename=None,
+                    source_content_type=None,
+                    source_size=None,
+                    source_sha256=None,
+                    source_key=None,
+                    source_attempt=None,
+                )
+            )
+            async with self.sessions.begin() as session:
+                if (
+                    await session.execute(stmt.returning(TranscriptionJob.id))
+                ).scalar_one_or_none():
+                    await session.execute(
+                        delete(Artifact).where(Artifact.job_id == job_id, Artifact.kind == "source")
+                    )
+                    return True
         return await self._update(job_id, values, only_if_active=True)
 
     async def set_progress(
@@ -306,10 +336,27 @@ class JobRepository:
                 **_bump(),
             )
         )
-        async with self.sessions() as session:
-            result = await session.execute(stmt)
-            await session.commit()
-            return bool(result.rowcount)  # type: ignore[attr-defined]
+        async with self.sessions.begin() as session:
+            if (
+                await session.execute(stmt.returning(TranscriptionJob.id))
+            ).scalar_one_or_none() is None:
+                return False
+            await session.execute(
+                delete(Artifact).where(Artifact.job_id == job_id, Artifact.kind == "source")
+            )
+            session.add(
+                Artifact(
+                    job_id=job_id,
+                    kind="source",
+                    format=filename.rsplit(".", 1)[-1].lower()[:16],
+                    storage_key=key,
+                    content_type=content_type or "application/octet-stream",
+                    size_bytes=size,
+                    sha256=sha256,
+                    created_at=utcnow(),
+                )
+            )
+            return True
 
     async def set_result(self, job_id: str, result: dict[str, Any]) -> bool:
         return await self._update(job_id, {"result": result}, only_if_active=True)
@@ -416,15 +463,6 @@ class ArtifactRepository:
                     sha256=sha256,
                     created_at=utcnow(),
                 )
-            )
-            await session.commit()
-
-    async def delete_for(self, job_id: str, *, kind: str) -> None:
-        """Delete every artifact of `kind` for a job (used when a superseded fetch source
-        is reclaimed, so no stale `source` row is left pointing at a deleted object)."""
-        async with self.sessions() as session:
-            await session.execute(
-                delete(Artifact).where(Artifact.job_id == job_id, Artifact.kind == kind)
             )
             await session.commit()
 

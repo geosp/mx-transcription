@@ -53,6 +53,7 @@ from mx_transcription.api.errors import ApiError, ErrorCode, error_responses, no
 from mx_transcription.api.events import job_event_stream
 from mx_transcription.api.services import Services, ServicesDep
 from mx_transcription.api.uploads import multipart_openapi, receive_upload
+from mx_transcription.config import Settings
 from mx_transcription.domain.jobs import JobStatus
 from mx_transcription.formats import ARTIFACT_FORMATS, FORMATS, ArtifactFormat
 from mx_transcription.persistence.repositories import (
@@ -338,21 +339,22 @@ def normalize_submission_url(url: str) -> str:
         raise ApiError(ErrorCode.VALIDATION_ERROR, f"url must be 1-{MAX_URL_CHARS} characters")
     try:
         parts = urlsplit(raw)
+        port = parts.port
     except ValueError as exc:
         raise ApiError(ErrorCode.VALIDATION_ERROR, "url is not parseable") from exc
     scheme = parts.scheme.lower()
     if scheme not in ("http", "https"):
         raise ApiError(ErrorCode.VALIDATION_ERROR, "url scheme must be http or https")
-    if parts.username or parts.password:
+    if parts.username is not None or parts.password is not None:
         raise ApiError(ErrorCode.VALIDATION_ERROR, "url must not carry credentials")
     host = parts.hostname or ""
     if not host:
         raise ApiError(ErrorCode.VALIDATION_ERROR, "url must have a host")
     if _is_refused_literal_ip(host):
         raise ApiError(ErrorCode.VALIDATION_ERROR, "url host is a private or reserved address")
-    netloc = host.lower()
-    if parts.port:
-        netloc = f"{netloc}:{parts.port}"
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
     return urlunsplit((scheme, netloc, parts.path, parts.query, ""))
 
 
@@ -600,6 +602,40 @@ async def submit_transcription(
     return job_out(job)
 
 
+async def _ensure_url_started(
+    job: JobRecord, services: Services, settings: Settings, *, replay: bool
+) -> None:
+    """A queued URL row reserves its workflow ID across pending or uncertain starts."""
+    if job.status != "queued":
+        return
+    try:
+        if replay and await services.workflows.workflow_status(job.workflow_id) is not None:
+            return
+        await services.workflows.start_transcription(
+            TranscriptionInput(
+                job_id=job.id,
+                engine=job.engine,
+                language=job.language,
+                word_timestamps=job.word_timestamps,
+                options=job.options,
+                formats=job.formats,
+                source_url=job.source_url,
+                fetch_wall_timeout_sec=settings.fetch_timeout_sec,
+            )
+        )
+    except Exception as exc:
+        try:
+            if await services.workflows.workflow_status(job.workflow_id) is not None:
+                return
+        except Exception:
+            logger.warning("could not confirm workflow start for job %s", job.id)
+        raise ApiError(
+            ErrorCode.WORKFLOW_UNAVAILABLE,
+            "workflow start unconfirmed; retry with the same Idempotency-Key",
+            headers={"Location": f"{PREFIX}/{job.id}"},
+        ) from exc
+
+
 @router.post(
     "/from-url",
     response_model=TranscriptionJobOut,
@@ -659,6 +695,14 @@ async def submit_transcription_from_url(
             fields[name] = value
     parsed = parse_fields(fields)
     engine = await resolve_engine(services, parsed.engine)
+    fingerprint = url_fingerprint(normalized, engine, parsed)
+    if idempotency_key is not None:
+        existing = await services.jobs.get_by_idempotency_key(idempotency_key)
+        if existing is not None:
+            result = _replay(existing, fingerprint, response)
+            await _ensure_url_started(existing, services, settings, replay=True)
+            return result
+
     await gate_submission(
         services,
         engine,
@@ -666,11 +710,6 @@ async def submit_transcription_from_url(
         word_timestamps=parsed.word_timestamps,
         options=parsed.options,
     )
-    fingerprint = url_fingerprint(normalized, engine, parsed)
-    if idempotency_key is not None:
-        existing = await services.jobs.get_by_idempotency_key(idempotency_key)
-        if existing is not None:
-            return _replay(existing, fingerprint, response)
 
     # The source arrives later, through the workflow's fetch_media step; only the URL
     # is stored now, and SourceOut reports the source fields as null until it lands.
@@ -696,27 +735,11 @@ async def submit_transcription_from_url(
         existing = await services.jobs.get_by_idempotency_key(idempotency_key)
         if existing is None:
             raise
-        return _replay(existing, fingerprint, response)
+        result = _replay(existing, fingerprint, response)
+        await _ensure_url_started(existing, services, settings, replay=True)
+        return result
 
-    try:
-        await services.workflows.start_transcription(
-            TranscriptionInput(
-                job_id=job_id,
-                engine=engine,
-                language=parsed.language,
-                word_timestamps=parsed.word_timestamps,
-                options=dict(parsed.options),
-                formats=list(parsed.formats),
-                source_url=body.url.strip(),
-                fetch_wall_timeout_sec=settings.fetch_timeout_sec,
-            )
-        )
-    except Exception as exc:
-        logger.exception("could not start the workflow for job %s", job_id)
-        await services.jobs.delete(job_id)
-        raise ApiError(
-            ErrorCode.WORKFLOW_UNAVAILABLE, "could not start the transcription workflow"
-        ) from exc
+    await _ensure_url_started(job, services, settings, replay=False)
     logger.info("accepted URL job %s on engine %s", job_id, engine)
     response.headers["Location"] = f"{PREFIX}/{job_id}"
     return job_out(job)

@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import ipaddress
 import socket
-from collections.abc import Callable
 
 # Python's ipaddress considers 100.64.0.0/10 (CGNAT) private from 3.13; check it
 # explicitly so the guard is correct on the supported 3.11/3.12 too.
@@ -44,10 +43,12 @@ def check_host(host: str) -> None:
     try:
         infos = socket.getaddrinfo(host, None)
     except socket.gaierror as exc:
+        if exc.errno == socket.EAI_AGAIN:
+            raise TimeoutError("temporary DNS failure") from exc
         raise RefusedAddressError(f"host {host!r} does not resolve") from exc
     for info in infos:
         ip = info[4][0]
-        if is_refused(ip):
+        if is_refused(str(ip)):
             raise RefusedAddressError(f"host {host!r} resolves to refused address {ip}")
 
 
@@ -55,7 +56,7 @@ class RefusedAddressError(Exception):
     pass
 
 
-_orig_connect: Callable[..., None] = socket.socket.connect
+_orig_connect = socket.socket.connect
 _orig_connect_ex = socket.socket.connect_ex
 _installed = False
 
@@ -82,11 +83,11 @@ def install_guard(*, allow_private: bool = False) -> None:
     """Replace `socket.socket.connect`/`connect_ex` with the checked versions, once.
 
     With `allow_private=True` (tests only) nothing is patched. Call at startup; the
-    guard covers every socket in the process, including those opened by yt-dlp/FFmpeg.
+    guard covers Python sockets in this process.
     """
     global _installed
     if allow_private or _installed:
         return
-    socket.socket.connect = _connect  # type: ignore[method-assign]
-    socket.socket.connect_ex = _connect_ex  # type: ignore[method-assign]
+    socket.socket.connect = _connect  # type: ignore[method-assign, assignment]
+    socket.socket.connect_ex = _connect_ex  # type: ignore[method-assign, assignment]
     _installed = True

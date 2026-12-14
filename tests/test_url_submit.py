@@ -88,13 +88,22 @@ async def test_from_url_requires_auth(api: httpx.AsyncClient) -> None:
     assert unauth.status_code == 401 and unauth.json()["code"] == "unauthorized"
 
 
-async def test_from_url_cleans_up_when_temporal_is_down(
+async def test_from_url_preserves_reservation_when_temporal_is_down(
     api: httpx.AsyncClient, gateway: RecordingGateway, services: Services
 ) -> None:
     gateway.fail_start = True
-    response = await submit_url(api)
+    headers = {"Idempotency-Key": "paused-start"}
+    response = await submit_url(api, headers=headers)
     assert response.status_code == 503 and response.json()["code"] == "workflow_unavailable"
-    assert (await api.get(BASE, headers=AUTH)).json()["total"] == 0
+    still_down = await submit_url(api, headers=headers)
+    assert (
+        still_down.status_code == 503
+        and still_down.headers["location"] == response.headers["location"]
+    )
+    gateway.fail_start = False
+    replay = await submit_url(api, headers=headers)
+    assert replay.status_code == 200 and replay.headers["location"] == response.headers["location"]
+    assert len(gateway.started) == 1
 
 
 # -- Validation (R13: refused URLs create no job) ---------------------------------------
@@ -113,6 +122,7 @@ async def test_from_url_cleans_up_when_temporal_is_down(
         "http://169.254.169.254/latest/meta-data",
         "http://100.64.5.6/a.mp3",
         "http://224.0.0.5/a.mp3",
+        "https://example.com:99999/a",
         "not-a-url",
         "",
         "https://example.com/" + "x" * 2100,
@@ -213,3 +223,24 @@ async def test_disabled_deployment_refuses_url_submission(
         assert response.status_code == 409 and response.json()["code"] == "ingestion_disabled"
         body = (await api.get("/api/v1/capabilities", headers=AUTH)).json()
         assert body["url_ingestion"]["enabled"] is False
+
+
+async def test_url_submission_recovers_lost_start_acknowledgement(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    start = gateway.start_transcription
+
+    async def lose_reply(job):
+        await start(job)
+        raise TimeoutError("start acknowledgement lost")
+
+    monkeypatch.setattr(gateway, "start_transcription", lose_reply)
+    headers = {"Idempotency-Key": "lost-start-ack"}
+    first = await submit_url(api, headers=headers)
+    replay = await submit_url(api, headers=headers)
+    assert first.status_code == 202
+    assert replay.status_code == 200
+    assert replay.json()["id"] == first.json()["id"]
+    assert len(gateway.started) == 1

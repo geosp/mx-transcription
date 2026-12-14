@@ -52,8 +52,10 @@ class ArtifactStore(Protocol):
 
     def local_file(self, key: str) -> Path | None: ...
 
+    def source_attempt_objects(self, job_id: str | None = None) -> dict[str, list[str]]: ...
+
     async def delete_prefix(self, prefix: str) -> int:
-        """Delete every object whose key starts with `prefix`; return how many."""
+        """Delete every object at or below the path component `prefix`; return how many."""
         ...
 
     async def check_writable(self) -> None:

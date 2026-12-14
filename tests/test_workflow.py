@@ -21,7 +21,9 @@ from typing import Any
 
 import httpx
 import pytest
+from temporalio.client import WorkflowFailureError
 from temporalio.common import RetryPolicy
+from temporalio.exceptions import CancelledError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import UnsandboxedWorkflowRunner
 
@@ -352,3 +354,39 @@ async def test_cancel_during_download(
     stored = await services.jobs.get(job_id)
     assert stored is not None and stored.source_key is None
     assert list(services.store.staging_dir.iterdir()) == []  # the partial file is gone
+
+
+async def test_cancel_during_source_commit(
+    settings: Settings,
+    services: Services,
+    fake_engine: FakeEngine,
+    fake_fetcher: FakeFetcher,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from temporalio import activity as temporal_activity
+
+    committing, cancellation_received = asyncio.Event(), asyncio.Event()
+    set_source = services.jobs.set_source
+
+    async def pause_commit(*args: Any, **kwargs: Any) -> bool:
+        committing.set()
+        while not temporal_activity.is_cancelled():
+            await asyncio.sleep(0.05)
+        cancellation_received.set()
+        return await set_source(*args, **kwargs)
+
+    monkeypatch.setattr(services.jobs, "set_source", pause_commit)
+    async with stack(settings, services, fake_engine, fetcher=fake_fetcher) as (api, env):
+        job_id = await submit_url(api)
+        await asyncio.wait_for(committing.wait(), 15)
+        assert (await api.post(f"{BASE}/{job_id}/cancel", headers=AUTH)).status_code == 202
+        await asyncio.wait_for(cancellation_received.wait(), 15)
+        with pytest.raises(WorkflowFailureError) as cancelled:
+            await env.client.get_workflow_handle(f"transcription-{job_id}").result()
+        assert isinstance(cancelled.value.cause, CancelledError)
+        job = await wait_for(api, job_id, {"cancelled", "complete", "failed"})
+    assert job["status"] == "cancelled"
+    assert fake_engine.calls == []
+    assert job["source"]["sha256"] is None
+    assert await services.artifacts.for_job(job_id, kind="source") == []
+    assert services.store.source_attempt_objects(job_id) == {}

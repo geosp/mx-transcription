@@ -409,7 +409,8 @@ async def test_commit_finishes_despite_cancellation(
     )
     await asyncio.sleep(0)  # let put_file / set_source start before cancelling
     commit.cancel()
-    await commit  # the shield loop runs the commit to completion despite the cancel
+    with pytest.raises(asyncio.CancelledError):
+        await commit
     landed = await services.jobs.get(job_id)
     assert landed is not None and landed.source_key is not None
     assert await services.store.read_bytes(landed.source_key) == fake_fetcher.media
@@ -426,3 +427,81 @@ async def test_activity_without_a_fetcher_is_internal_error(
             activity.fetch_media, FetchMediaInput(job_id, url=MEDIA_URL)
         )
     assert exc.value.type == "internal_error"
+
+
+async def test_late_attempt_leaves_winner_and_progress_intact(
+    services: Services,
+    settings: Settings,
+    fake_fetcher: FakeFetcher,
+) -> None:
+    from dataclasses import replace
+
+    job_id = await make_url_job(services)
+    activity = cpu(services, settings, fake_fetcher)
+    req = FetchMediaInput(job_id, url=MEDIA_URL)
+    env = ActivityEnvironment()
+    env.info = replace(env.info, attempt=2)
+    await env.run(activity.fetch_media, req)
+    await services.jobs.mark(job_id, "running", stage="preparing", progress=0.05)
+    env.info = replace(env.info, attempt=1)
+    fake_fetcher.filename = "late.wav"
+    await env.run(activity.fetch_media, req)
+    job = await services.jobs.get(job_id)
+    assert (job.stage, job.progress, job.source_attempt) == ("preparing", 0.05, 2)
+    assert services.store.source_attempt_objects(job_id) == {job_id: [source_object_key(job_id, 2)]}
+    assert [a.storage_key for a in await services.artifacts.for_job(job_id, kind="source")] == [
+        job.source_key
+    ]
+
+
+async def test_terminal_cleanup_reclaims_unrecorded_attempts(
+    services: Services,
+    settings: Settings,
+    fake_fetcher: FakeFetcher,
+) -> None:
+    from mx_transcription.workers.types import MarkJobInput
+
+    job_id = await make_url_job(services)
+    activity = cpu(services, settings, fake_fetcher)
+    for attempt in (1, 2, 3):
+        await services.store.put_bytes(source_object_key(job_id, attempt), fake_fetcher.media)
+    await activity.reclaim_terminal_sources()
+    assert len(services.store.source_attempt_objects(job_id)[job_id]) == 3
+    await ActivityEnvironment().run(activity.mark_job, MarkJobInput(job_id, "failed"))
+    assert services.store.source_attempt_objects(job_id) == {}
+
+
+async def test_paused_lower_commit_cannot_replace_winning_artifact(
+    services: Services,
+    settings: Settings,
+    fake_fetcher: FakeFetcher,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_id = await make_url_job(services)
+    activity = cpu(services, settings, fake_fetcher)
+    job = await services.jobs.get(job_id)
+    committed, resume = asyncio.Event(), asyncio.Event()
+    set_source = services.jobs.set_source
+
+    async def pause_lower(*args: Any, **kwargs: Any) -> bool:
+        won = await set_source(*args, **kwargs)
+        if kwargs["attempt"] == 1:
+            committed.set()
+            await resume.wait()
+        return won
+
+    monkeypatch.setattr(services.jobs, "set_source", pause_lower)
+    lower = asyncio.create_task(
+        activity._record_source(job, _tmp(services, "lower", b"old"), "old.wav", "audio/wav", 1)
+    )
+    try:
+        await asyncio.wait_for(committed.wait(), 5)
+        await activity._record_source(
+            job, _tmp(services, "higher", b"new"), "new.mp3", "audio/mpeg", 2
+        )
+    finally:
+        resume.set()
+        await lower
+    (artifact,) = await services.artifacts.for_job(job_id, kind="source")
+    assert artifact.storage_key == source_object_key(job_id, 2)
+    assert await services.store.read_bytes(artifact.storage_key) == b"new"

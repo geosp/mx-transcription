@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Coroutine
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -97,6 +99,24 @@ def _fail(message: str, code: str, *, retryable: bool = False) -> ApplicationErr
     return ApplicationError(message, type=code, non_retryable=not retryable)
 
 
+async def _finish_io(operation: Coroutine[Any, Any, None]) -> None:
+    """Finish an owned write before cleanup, and deliver any pending cancellation."""
+    task = asyncio.create_task(operation)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception as exc:
+            if cancelled:
+                raise asyncio.CancelledError from exc
+            raise
+    if cancelled:
+        raise asyncio.CancelledError
+    task.result()
+
+
 class CpuActivities:
     def __init__(
         self,
@@ -168,7 +188,7 @@ class CpuActivities:
                 last_detail = loop.time()
                 async for chunk in chunks:
                     try:
-                        writer.write(chunk)
+                        await _finish_io(asyncio.to_thread(writer.write, chunk))
                     except UploadTooLargeError as exc:
                         raise _fail(str(exc), "media_too_large") from exc
                     except UploadRejectedError as exc:
@@ -190,7 +210,8 @@ class CpuActivities:
                     check_filename(head.filename)
                 except UploadRejectedError as exc:
                     raise _fail(str(exc), "media_invalid") from exc
-                tmp = writer.detach()
+                await _finish_io(asyncio.to_thread(writer.finish))
+            tmp = writer.detach()
         except (UploadRejectedError, UploadTooLargeError) as exc:
             code = "media_invalid" if isinstance(exc, UploadRejectedError) else "media_too_large"
             raise _fail(str(exc), code) from exc
@@ -208,23 +229,36 @@ class CpuActivities:
         # _finish_uninterruptible). The commit is fenced to this attempt, so a timed-out
         # zombie attempt cannot overwrite a higher attempt's committed source (M6).
         try:
-            await self._commit_uninterruptible(job, tmp, head.filename, head.content_type, attempt)
+            await self._commit_uninterruptible(
+                job, tmp, head.filename, head.content_type, attempt, sha256=writer.sha256
+            )
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
 
     async def _commit_uninterruptible(
-        self, job: JobRecord, tmp: Any, filename: str, content_type: str | None, attempt: int
+        self,
+        job: JobRecord,
+        tmp: Path,
+        filename: str,
+        content_type: str | None,
+        attempt: int,
+        *,
+        sha256: str | None = None,
     ) -> None:
-        task = asyncio.ensure_future(self._record_source(job, tmp, filename, content_type, attempt))
-        while True:
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                continue  # cancellation waits for the commit to land (R10, D6)
+        await _finish_io(
+            self._record_source(job, tmp, filename, content_type, attempt, sha256=sha256)
+        )
 
     async def _record_source(
-        self, job: JobRecord, tmp: Any, filename: str, content_type: str | None, attempt: int
+        self,
+        job: JobRecord,
+        tmp: Path,
+        filename: str,
+        content_type: str | None,
+        attempt: int,
+        *,
+        sha256: str | None = None,
     ) -> None:
         # The object is keyed by this attempt, so concurrent attempts never share a path;
         # the recorded row is fenced by attempt in `set_source`, so exactly one attempt
@@ -232,7 +266,7 @@ class CpuActivities:
         # just wrote. A losing (zombie/late) attempt drops its own object and changes
         # nothing. (M3 + M6: no dangling key, no provenance mismatch, no clobber.)
         key = source_object_key(job.id, attempt)
-        stored = await self.store.put_file(key, tmp)
+        stored = await self.store.put_file(key, tmp, sha256=sha256)
         won = await self.jobs.set_source(
             job.id,
             attempt=attempt,
@@ -257,16 +291,18 @@ class CpuActivities:
         # and would miss an object a committed lower attempt left behind.
         for prior in range(1, attempt):
             await self.store.delete_prefix(source_object_key(job.id, prior))
-        await self.artifacts.delete_for(job.id, kind="source")
-        await self.artifacts.put(
-            job.id,
-            kind="source",
-            format=filename.rsplit(".", 1)[-1].lower()[:16],
-            storage_key=stored.key,
-            content_type=content_type or "application/octet-stream",
-            size_bytes=stored.size,
-            sha256=stored.sha256,
-        )
+
+    async def reclaim_terminal_sources(self, job_id: str | None = None) -> None:
+        # Enumerate before reading the row. Only terminal or deleted jobs have immutable
+        # provenance, so no in-flight winner can acquire an object we decide to remove.
+        objects = await asyncio.to_thread(self.store.source_attempt_objects, job_id)
+        for owner, keys in objects.items():
+            job = await self.jobs.get(owner)
+            if job is not None and not job.is_terminal:
+                continue
+            for key in keys:
+                if job is None or key != job.source_key:
+                    await self.store.delete_prefix(key)
 
     @activity.defn(name=MARK_JOB_ACTIVITY)
     async def mark_job(self, mark: MarkJobInput) -> bool:
@@ -278,6 +314,8 @@ class CpuActivities:
             error_code=mark.error_code,
             error_message=mark.error_message,
         )
+        if mark.status in {"cancelled", "failed", "complete"}:
+            await self.reclaim_terminal_sources(mark.job_id)
         if not updated:
             logger.info("job %s is gone or finished; not marking %s", mark.job_id, mark.status)
         return updated

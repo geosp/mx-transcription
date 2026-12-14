@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import threading
 import wave
+from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -34,7 +35,17 @@ class FakeBackend:
 
 
 def client_for(backend: Any, api_key: str | None = KEY) -> TestClient:
-    return TestClient(create_app(backend, api_key=api_key))
+    @asynccontextmanager
+    async def open_fetch(request):
+        head, stream = backend.open(**request)
+
+        async def chunks():
+            for chunk in stream:
+                yield chunk
+
+        yield head, chunks()
+
+    return TestClient(create_app(open_fetch, api_key=api_key))
 
 
 def body(url: str = "https://example.com/x", **kw: Any) -> dict[str, Any]:
@@ -139,6 +150,9 @@ WAV = _make_wav()
 
 class _MediaHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/temporary.wav":
+            self.send_error(503)
+            return
         self.send_response(200)
         self.send_header("Content-Type", "audio/wav")
         self.send_header("Content-Length", str(len(WAV)))
@@ -193,3 +207,78 @@ def test_scheme_is_refused_before_any_network() -> None:
     with pytest.raises(FetchError) as excinfo:
         backend.open("file:///etc/passwd", max_bytes=100, max_duration_seconds=60)
     assert excinfo.value.code == "refused_address"
+
+
+def test_empty_key_disables_fetch() -> None:
+    backend = FakeBackend()
+    client = client_for(backend, api_key=None)
+    assert client.get("/health").status_code == 200
+    assert client.post("/v1/fetch", json=body()).status_code == 503
+    assert backend.calls == []
+
+
+def test_subprocess_fetch_streams_media(media_server: str) -> None:
+    from mx_fetcher_yt_dlp.process import fetch_process
+
+    app = create_app(lambda request: fetch_process(request, 5, True), api_key=KEY)
+    response = TestClient(app).post(
+        "/v1/fetch",
+        json=body(media_server, max_bytes=10000),
+        headers={"Authorization": f"Bearer {KEY}"},
+    )
+    assert response.status_code == 200
+    assert response.content == WAV
+
+
+def test_subprocess_maps_origin_503_to_retryable_response(media_server: str) -> None:
+    from mx_fetcher_yt_dlp.process import fetch_process
+
+    app = create_app(lambda request: fetch_process(request, 5, True), api_key=KEY)
+    response = TestClient(app).post(
+        "/v1/fetch",
+        json=body(media_server.replace("/clip.wav", "/temporary.wav")),
+        headers={"Authorization": f"Bearer {KEY}"},
+    )
+    assert response.status_code == 504
+    assert response.json()["code"] == "timeout"
+
+
+def test_subprocess_deadline_covers_extraction() -> None:
+    from mx_fetcher_yt_dlp.process import fetch_process
+
+    requested = threading.Event()
+    release = threading.Event()
+
+    class StalledOrigin(_MediaHandler):
+        def do_GET(self) -> None:
+            requested.set()
+            release.wait(5)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), StalledOrigin)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        app = create_app(lambda request: fetch_process(request, 1, True), api_key=KEY)
+        response = TestClient(app).post(
+            "/v1/fetch",
+            json=body(f"http://127.0.0.1:{server.server_port}/clip.wav"),
+            headers={"Authorization": f"Bearer {KEY}"},
+        )
+        assert requested.is_set()
+        assert response.status_code == 504
+        assert response.json()["code"] == "timeout"
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_unicode_title_has_an_ascii_header() -> None:
+    from mx_fetcher_yt_dlp.backend import _safe_filename
+
+    backend = FakeBackend()
+    backend.head = MediaHead(_safe_filename("東京", "m4a"), "audio/mp4", None)
+    response = client_for(backend).post(
+        "/v1/fetch", json=body(), headers={"Authorization": f"Bearer {KEY}"}
+    )
+    assert response.status_code == 200
+    assert response.headers["x-filename"] == "media.m4a"
