@@ -226,53 +226,115 @@ class YtDlpBackend:
             "socket_timeout": 30,
             "http_headers": {"User-Agent": "mx-transcription-fetcher/0.1"},
         }
+        # yt-dlp stays open until the stream ends: ranged reads make further requests.
+        ydl = SingleMediaDL(opts)
         try:
-            with SingleMediaDL(opts) as ydl:
-                info = ydl.extract_info(url, download=False, process=True)
-                if info is None:
-                    raise FetchError("unavailable", "site returned nothing")
-                if _is_playlist(info):
-                    raise FetchError("unsupported_url", "playlists are refused")
-                if info.get("is_live"):
-                    raise FetchError("live_stream", "live media is refused")
-                duration = info.get("duration")
-                if duration is not None and float(duration) > max_duration_seconds:
-                    raise FetchError("too_long", f"duration {duration}s exceeds the limit")
-                fmt = _select_format(info)
-                ext = str(fmt.get("ext") or "mp4")
-                head = MediaHead(
-                    filename=_safe_filename(str(info.get("title") or ""), ext),
-                    content_type=_EXT_MIME.get(
-                        f".{_EXT_REMAP.get(ext.lower(), ext.lower())}", "application/octet-stream"
-                    ),
-                    duration_seconds=float(duration) if duration else None,
-                )
-                request = Request(fmt["url"], headers=fmt.get("http_headers") or {})
-                try:
-                    response = ydl.urlopen(request)
-                except Exception as exc:  # the media host may differ from the page host
-                    if isinstance(exc, RefusedAddressError):
-                        raise FetchError("refused_address", str(exc)) from exc
-                    raise _classify(exc) from exc
-                return head, self._stream(response, max_bytes, deadline)
-        except FetchError:
+            info = ydl.extract_info(url, download=False, process=True)
+            if info is None:
+                raise FetchError("unavailable", "site returned nothing")
+            if _is_playlist(info):
+                raise FetchError("unsupported_url", "playlists are refused")
+            if info.get("is_live"):
+                raise FetchError("live_stream", "live media is refused")
+            duration = info.get("duration")
+            if duration is not None and float(duration) > max_duration_seconds:
+                raise FetchError("too_long", f"duration {duration}s exceeds the limit")
+            fmt = _select_format(info)
+            ext = str(fmt.get("ext") or "mp4")
+            head = MediaHead(
+                filename=_safe_filename(str(info.get("title") or ""), ext),
+                content_type=_EXT_MIME.get(
+                    f".{_EXT_REMAP.get(ext.lower(), ext.lower())}", "application/octet-stream"
+                ),
+                duration_seconds=float(duration) if duration else None,
+            )
+            piece = _piece_size(fmt)
+            headers = dict(fmt.get("http_headers") or {})
+            response = _request(ydl, fmt["url"], headers, (0, piece - 1) if piece else None)
+        except BaseException as exc:
+            ydl.close()
+            if isinstance(exc, DownloadError):
+                raise _classify(exc) from exc
             raise
-        except DownloadError as exc:
-            raise _classify(exc) from exc
+        chunks = _media_chunks(ydl, fmt["url"], headers, piece, response)
+        return head, self._stream(chunks, max_bytes, deadline, ydl)
 
     @staticmethod
-    def _stream(response: Any, max_bytes: int, deadline: float) -> Iterator[bytes]:
+    def _stream(
+        chunks: Iterator[bytes], max_bytes: int, deadline: float, ydl: Any
+    ) -> Iterator[bytes]:
         seen = 0
         try:
-            while True:
+            for chunk in chunks:
                 if time.monotonic() > deadline:
                     raise FetchError("timeout", "wall-time cap exceeded")
-                chunk = response.read(_CHUNK)
-                if not chunk:
-                    return
                 seen += len(chunk)
                 if seen > max_bytes:
                     raise FetchError("too_large", "media exceeds the byte limit")
                 yield chunk
         finally:
+            close = getattr(chunks, "close", None)
+            if close is not None:
+                close()
+            ydl.close()
+
+
+def _piece_size(fmt: dict[str, Any]) -> int | None:
+    """The piece size yt-dlp attaches to a format whose host throttles long reads.
+
+    YouTube serves one unranged request at about playback speed, but ranged requests of
+    this size at full speed; yt-dlp's own downloader reads in these pieces too (issue #5).
+    """
+    size = (fmt.get("downloader_options") or {}).get("http_chunk_size")
+    return size if isinstance(size, int) and size > 0 else None
+
+
+def _request(
+    ydl: Any, url: str, headers: dict[str, str], byte_range: tuple[int, int] | None
+) -> Any:
+    if byte_range is not None:
+        headers = {**headers, "Range": f"bytes={byte_range[0]}-{byte_range[1]}"}
+    try:
+        return ydl.urlopen(Request(url, headers=headers))
+    except Exception as exc:  # the media host may differ from the page host
+        if isinstance(exc, RefusedAddressError):
+            raise FetchError("refused_address", str(exc)) from exc
+        raise _classify(exc) from exc
+
+
+def _total_size(content_range: str | None) -> int | None:
+    match = re.fullmatch(r"\s*bytes\s+\d+-\d+/(\d+)\s*", content_range or "")
+    return int(match.group(1)) if match else None
+
+
+def _media_chunks(
+    ydl: Any, url: str, headers: dict[str, str], piece: int | None, response: Any
+) -> Iterator[bytes]:
+    """The media's bytes: one response, or consecutive ranges of `piece` bytes.
+
+    A host that ignores the range answers 200 with the whole file, which is read as is.
+    """
+    start = 0
+    total: int | None = None
+    while True:
+        ranged = piece is not None and response.status == 206
+        if ranged and total is None:
+            total = _total_size(response.headers.get("Content-Range"))
+        got = 0
+        try:
+            while chunk := response.read(_CHUNK):
+                got += len(chunk)
+                yield chunk
+        finally:
             response.close()
+        if not ranged:
+            return
+        assert piece is not None
+        start += got
+        if total is not None and start >= total:
+            return
+        if total is None and got < piece:
+            return
+        if got == 0:
+            raise FetchError("timeout", "the media host returned an empty range")
+        response = _request(ydl, url, headers, (start, start + piece - 1))
