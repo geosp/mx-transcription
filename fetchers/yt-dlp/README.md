@@ -23,16 +23,24 @@ refuses sources available only as segmented HLS or DASH streams.
 | `x-duration-seconds` | Duration, omitted when the site does not report one |
 
 Failure: JSON `{"code": ..., "detail": ...}` with one of the stable codes and its HTTP
-status. `detail` is free text for people, such as `HTTP 403 from <host>`; it never holds a
-media URL. The fetcher logs every failure it returns this way at WARNING, with its full detail. A `refused_address`
-response always carries the fixed detail `the URL leads to an address or scheme the fetcher
-refuses` and never names the refused address, which appears only in the fetcher's log.
+status. `detail` is free text for people, written by the fetcher itself, such as
+`HTTP 403 from <host>` or `the site or its media is not supported (UnsupportedError)`. It never
+carries yt-dlp's or the site's message text, so it never holds a URL; an HTTP failure names only
+the responding host. The fetcher logs every fetch failure at WARNING with its full detail
+(request-validation replies are not fetch failures), including one after streaming has started,
+which ends the stream short. A `refused_address` response always carries the fixed detail `the URL leads to an address
+or scheme the fetcher refuses` and never names the refused address, which appears only in the
+fetcher's log.
+
+yt-dlp's own messages, such as why a site refused a video, are logged only at
+`LOG_LEVEL=DEBUG`. They can hold full URLs, signed media URLs included, so use DEBUG for
+diagnosis only.
 
 | Code | HTTP | Meaning |
 | --- | --- | --- |
 | `unsupported_url` | 415 | Playlist, or a site/formats yt-dlp cannot serve |
 | `unavailable` | 404 | Removed, private, geo-blocked or login-required media |
-| `refused_address` | 403 | The URL leads to an address or scheme the fetcher refuses: any address involved (page, redirect or media host) is private/loopback/link-local/CGNAT/multicast/reserved, or the submitted URL's scheme is not http(s). A redirect to another scheme is `unsupported_url` |
+| `refused_address` | 403 | The URL leads to an address or scheme the fetcher refuses: any address involved (page, redirect or media host) is private/loopback/link-local/CGNAT/multicast/reserved, or the submitted URL's scheme is not http(s). A page that redirects to another scheme is `unsupported_url`; a media request redirected there is `unavailable` |
 | `too_large` | 413 | Media exceeds `max_bytes` |
 | `too_long` | 413 | Reported duration exceeds `max_duration_seconds` |
 | `live_stream` | 415 | Live media, refused by design |

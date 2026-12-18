@@ -2,10 +2,10 @@
 title: Wait for YouTube media to become available before fetching it
 status: implemented
 created: 2026-12-17
-updated: 2026-12-17
+updated: 2026-12-18
 risk: rigorous
 triggers: [security]
-design_review: { status: passed, rounds: 2, last: 2026-12-17 }
+design_review: { status: passed, rounds: 4, last: 2026-12-18 }
 approved: 2026-12-17
 adr_review: null
 ---
@@ -21,17 +21,18 @@ fail as `timeout` if the wait would pass the fetch deadline.
 
 The real cause (a 403 from the media host) reached no log or job. The fetcher will record
 `HTTP <status> from <host>` as the failure's detail, log it, and send it to the core, which adds
-up to 300 characters of it to the job's error message. Any address-guard refusal will fail as
-`refused_address` instead of crashing the fetch, and the address never leaves the fetcher.
+up to 300 characters of it to the job's error message. An address-guard refusal before streaming
+fails as `refused_address` instead of crashing the fetch, and the address never leaves the fetcher.
 
 ```text
 extract ──▶ select format ──▶ wait until available_at (R1, R2) ──▶ ranged media requests
 failure: backend detail ──▶ subprocess ──▶ fetcher log + JSON detail ──▶ core job error (R3–R8)
 ```
 
-Main risk: API clients see more fetcher text. Mitigation: host only, never a URL (D3); a fixed
-text for refused addresses (R5); a length cap (R6). Most of this is in unpushed commit `270a8a4`;
-this plan checks it and adds R5, R8 and the subprocess logging (D1).
+Main risk: API clients see more fetcher text. Mitigation (phase 02, after this plan's PR #8 leaked
+raw yt-dlp text, redirect URLs included): the fetcher composes every detail itself, e.g. `the site
+or its media is not supported (UnsupportedError)` (R9, D7), names hosts, never URLs (D3), hides
+refused addresses (R5), and logs yt-dlp's own messages only at DEBUG (R10).
 
 ## Why
 
@@ -56,11 +57,14 @@ this plan checks it and adds R5, R8 and the subprocess logging (D1).
   carries a fixed detail and the address stays in the fetcher's log.
 - The core's job error message carries the fetcher's detail, capped.
 - `fetchers/yt-dlp/README.md` documents `detail`.
+- Phase 02: every detail is written by the fetcher; yt-dlp's own messages are logged only at DEBUG;
+  a failure after streaming starts is logged by code and detail, without a traceback.
 
 ### Non-goals
 
 - No new error codes, HTTP statuses or retry rules, in the fetcher or the core.
 - No change to format selection.
+- The job's `source.url` still returns the submitted URL to its submitter, as today.
 - Failures after the media starts streaming (e.g. a 403 on a later piece) still reach the job as a
   transport error; they need a channel after the response headers and are left for later.
 
@@ -78,8 +82,7 @@ this plan checks it and adds R5, R8 and the subprocess logging (D1).
 - **media host**: the host serving the media bytes (e.g. `*.googlevideo.com`), often not the page's host.
 - **detail**: the free-text cause carried next to a fetcher code, in `FetchError` and in the error
   JSON `{"code", "detail"}`.
-- **exception chain**: the `__cause__`/`__context__` links `_classify` follows to find the original
-  error inside yt-dlp's wrappers.
+- **exception chain**: the `__cause__`/`__context__` links `_classify` follows inside yt-dlp's wrappers.
 - **fetcher modules**: `backend` wraps yt-dlp (`YtDlpBackend.open` extracts and streams;
   `_request` makes each media request; `_classify` maps errors to fetcher codes); `process` runs one
   fetch in a subprocess; `server` is the HTTP API, whose `_error` builds every error response.
@@ -136,6 +139,25 @@ A connection the address guard refuses before streaming starts, during extractio
 - **Given** a page that redirects to a refused address, **when** it is fetched, **then** it fails `refused_address`, which the core does not retry.
 - **Given** a format whose media host is a refused address, **when** it is requested, **then** it fails `refused_address`.
 
+### R9 · Only fetcher-composed text leaves a failed fetch
+
+A failure's detail is one the fetcher writes (listed in notes.md#d7) and never contains text from a third-party exception, in the response, the fetcher's WARNING lines (R4, R11) or the job error message.
+- **Given** a submitted URL with a secret in its query that yt-dlp cannot handle, **when** the fetch fails `unsupported_url`, **then** the secret is in neither the response, the failure log nor the job error message.
+- **Given** a URL that redirects to an unsupported page whose query holds a secret the submitted URL did not, **when** the fetch fails, **then** that secret is in neither the response, the failure log nor the job error message.
+- **Given** a media request that fails with a non-HTTP yt-dlp error whose message holds a signed URL, **when** the fetch fails, **then** the detail names the failure without the URL.
+- **Given** the media host answers 403, **when** the fetch fails, **then** the detail is still `HTTP 403 from <host>` (R3).
+
+### R10 · yt-dlp's own messages are logged only at DEBUG
+
+At any `LOG_LEVEL` above DEBUG (INFO by default), yt-dlp writes none of its messages to the fetch subprocess's stderr.
+- **Given** the redirect of R9's second scenario and `LOG_LEVEL=INFO`, **when** the fetch fails, **then** the fetcher's stderr holds no part of the redirect URL's query.
+- **Given** `LOG_LEVEL=DEBUG`, **when** a fetch fails on an unsupported page, **then** yt-dlp's error message is in the fetcher's stderr.
+
+### R11 · A failure after streaming starts is logged without a traceback
+
+A fetch that fails after its headers were sent logs its code and detail at WARNING, prints no traceback, and still ends the stream as a failure.
+- **Given** a later media piece redirected to another scheme with a signed URL, **when** the fetch fails, **then** the fetcher's stderr has the code and detail and no part of the media URL's query, and the stream ends as a failure, as today.
+
 ## Decisions
 
 ### D1 · Sleep before the first media request, as yt-dlp does
@@ -144,8 +166,7 @@ Sleep in the backend until `available_at` + 1 s, after format selection and befo
 ranged request, and log the wait. The margin matches issue #7's measurement (206 at
 `available_at` + 1 s) and yt-dlp's own rounding. The fetch subprocess logs the `mx_fetcher_yt_dlp`
 logger only, to stderr, so the line reaches the container log and urllib3 never logs signed URLs.
-Rejected: yt-dlp's downloader, which writes files. Retrying a 403, which can't tell a late format
-from a refusal. Picking an available format: lower quality, and all may be late. Details: notes.md#d1
+Rejected: yt-dlp's downloader, retrying a 403, picking an available format (notes.md#d1).
 
 ### D2 · Fail a too-long wait as `timeout`
 
@@ -161,25 +182,48 @@ only the host. Rejected: the full URL (puts signed parameters in logs and jobs);
 
 ### D4 · The fetcher replaces refused-address detail at its single error exit
 
-The server's `_error` logs the full detail, then returns R5's fixed text for `refused_address`.
-Every fetch failure before streaming, in-process or from the subprocess, leaves through `_error`;
-the crash that bypassed it is gone with R8. Rejected: scrubbing in the guard (the log needs the address); in the core (the
-fetcher is the trust boundary); regex-scrubbing IPs (fragile, IPv6).
+The server's `_error`, which every fetch failure before streaming leaves through, logs the full
+detail, then returns R5's fixed text for `refused_address`. Rejected: scrubbing in the guard (the
+log needs the address) or the core (the fetcher is the trust boundary); regexes (fragile, IPv6).
 
 ### D5 · The core shows `code: detail`
 
-`FetchClient` writes `fetcher refused the URL (<code>: <detail>)`, its existing wording plus the
-detail, skipping a detail equal to the code. Rejected: a separate job field (API change for a
-diagnostic).
+`FetchClient` writes `fetcher refused the URL (<code>: <detail>)`, skipping a detail equal to the
+code; a retried job keeps its last attempt's. Rejected: a separate job field (API change).
 
 ### D6 · Find guard refusals in yt-dlp's hidden errors
 
 `_classify` also walks `NoSupportingHandlers.unexpected_errors`, where yt-dlp keeps the guard's
 error, and returns `refused_address` with the guard's text as detail. `open` now classifies
-yt-dlp's request errors too, not only `DownloadError`, so none crashes the subprocess. A handler
-failure that isn't a guard refusal then gets a code instead of a retried crash; it is logged at
-WARNING (R4). Rejected: matching the guard's text in messages (yt-dlp never puts it there);
-catching every exception in `open` (would hide bugs as `unavailable`). Details: notes.md#d6
+yt-dlp's request errors too, not only `DownloadError`, so none crashes the subprocess. Another
+handler failure gets the fallback code (`unavailable` or `unsupported_url`), logged (R4) and not
+retried, since a non-transport error recurs. Rejected alternatives: notes.md#d6
+
+### D7 · Compose each detail from the classification
+
+`_classify` keeps using yt-dlp's message to choose the code: when nothing more specific matched, its
+fallbacks pick `unsupported_url` if the message says the URL or formats are unsupported, else
+`unavailable`. Their detail becomes a fixed phrase for the code plus the type name of the last
+yt-dlp exception the chain walk visits, e.g. `the site or its media is not supported (UnsupportedError)`. HTTP and other fixed
+details stay. The guard's text is the fetcher's own, so it stays the `refused_address` detail,
+logged and replaced at `_error` (D4). Rejected: regex redaction (misses forms nobody listed);
+dropping the detail (loses what #7 needed); R6's cap (hides nothing). Details: notes.md#d7
+
+### D8 · Log yt-dlp's messages at DEBUG
+
+yt-dlp's `logger` option receives every message it would print. The fetcher passes one that writes
+them all at DEBUG to `mx_fetcher_yt_dlp.yt_dlp`, so at the default `LOG_LEVEL=INFO` none reaches
+stderr, while `DownloadError` is still raised. An operator chasing a non-HTTP failure sets DEBUG and
+sees yt-dlp's reason, URLs included. Rejected: discarding them (nothing would say why most YouTube
+refusals failed); discarding all stderr (hides the fetcher's log); pattern filters. Details: notes.md#d8
+
+### D9 · Catch failures in the streaming loop
+
+The fetch subprocess catches a `FetchError` from its chunk loop, logs it like R4, and exits with
+status 1, as an uncaught exception does, so the parent's handling is unchanged. Failed requests
+and body reads are classified into a `FetchError` (`_request`, `_read`); a deadline kill, which the
+parent's timer always makes first, is logged by the parent as `timeout`. Rejected: leaving tracebacks (they print yt-dlp's
+chained text, signed URLs included); a channel to the job after the headers (the Non-goal). Details: notes.md#d9
 
 ## Assumptions
 
@@ -188,30 +232,34 @@ catching every exception in `open` (would hide bugs as `unavailable`). Details: 
   error JSON shape stay the same, and job `error.code` is unchanged.
 - Deploying in either order is safe. An old fetcher's detail never names an address, because its
   subprocess sent only the code. An old core ignores `detail`.
-- Signed media URLs are only requested through `_request`, whose failures report status and host
-  (D3). yt-dlp's other text that reaches a job is about the page the client submitted.
+- ~~yt-dlp's other text that reaches a job is about the submitted page.~~ Wrong (PR #8 review):
+  it can hold a redirect target's full URL (notes.md#d7). Replaced by R9 and D7.
 - `available_at` is wall-clock time; the wait uses `time.time()`, the deadline the monotonic clock.
   Details: notes.md#d1
 - A fetch that fails per R2 and is retried gets a new `available_at` from a fresh extraction.
-- Commit `270a8a4` on `fix/7-available-at` is the starting point; phase 01 task 3.3 recommits without its
-  `Co-Authored-By` trailer, which this repository's commits don't use.
 
 ## Risks
 
-- yt-dlp changes `available_at` units or meaning → a wait past the deadline fails fast with the
-  wait in the detail (R2), after the job's 3 fetch attempts; a wrong wait inside the deadline sleeps
-  up to 1800 s, then likely fails. No cap below the deadline, as in yt-dlp.
+- yt-dlp changes `available_at`'s meaning → a wait past the deadline fails fast (R2); a wrong wait
+  inside it sleeps up to 1800 s, then likely fails. No cap below the deadline, as in yt-dlp.
 - YouTube refuses for other reasons after the wait → the job and log now show status and host.
-- More fetcher text reaches API clients → host only (D3), refused addresses hidden (R5), cap (R6).
+- More fetcher text reaches API clients → composed details only (R9, D7), host only (D3),
+  refused addresses hidden (R5).
+- Non-HTTP failures read alike at INFO (most are `ExtractorError`) → the detail still names the
+  code and the type; `LOG_LEVEL=DEBUG` shows yt-dlp's reason, URLs included, so it is for diagnosis (D8).
+- A fetch subprocess that crashes on an exception other than `FetchError` prints Python's traceback,
+  with its text, to stderr → such crashes are bugs; expected failures are caught (R8, R11).
 - D6 misses a refusal yt-dlp wraps some other way → it fails with another code, as today; R8's
   tests cover both known paths.
 
 ## Rollout & rollback
 
-Rebuild and redeploy the fetcher image and the cpu worker, in either order; the API doesn't run
-`FetchClient`. Only activity code changes, no workflow code, so jobs already running survive the
-redeploy. Then submit the link from Why through `POST /api/v1/transcriptions/from-url`. Rollback:
-redeploy the previous images; no data changes.
+PR #8 carries both phases, so phase 01 (live only locally) never ships alone. Redeploy the fetcher
+and cpu worker in either order; phase 02 changes only the fetcher, and no workflow code changes.
+Then submit the link from Why, and, at INFO, an unsupported URL with a made-up token in its query,
+which must not appear in its job error or the fetcher's log. Re-run the job check of Impact › Data
+and cut any hit back to `fetcher refused the URL (<code>)`. Rollback: rebuild both from `main`; each
+build overwrites the image tag, so no earlier image is kept.
 
 ## Open questions
 
@@ -221,7 +269,8 @@ redeploy the previous images; no data changes.
 
 - Packages / directories: `fetchers/yt-dlp/` (backend, process, server, README, tests);
   `src/mx_transcription/workers/fetch_client.py`; `tests/test_fetch_media.py`, `tests/fakes/fetcher.py`
-- Data: none
+- Data: none. Jobs failed on the local deployment since phase 01 hold no fetcher detail (checked
+  2026-12-18: 3 jobs, none with one); Rollout re-checks after the redeploy.
 - Jobs / APIs: fetcher `POST /v1/fetch` error `detail`; `fetch_media` activity's job error message
 
 ## Links
@@ -229,7 +278,7 @@ redeploy the previous images; no data changes.
 - Issue #7 — the 403-before-`available_at` diagnosis, the measurements and the acceptance criteria.
 - Issue #5 — the fetcher reads throttled media in ranged pieces of yt-dlp's `http_chunk_size`; the wait goes before the first piece.
 - `docs/plans/2026-12-13-url-ingestion/` — added the fetcher and its address guard; refusals fail the job as `media_unavailable`.
-- `fetchers/yt-dlp/README.md` — the fetcher's codes; `refused_address` is the code for a refused address, which R8 restores.
+- `fetchers/yt-dlp/README.md` — the fetcher's codes; `refused_address` is the code for a refused address, which R8 extends to redirects and media hosts.
 - `reviews.md` — the design review rounds, with each finding's resolution.
 
 ## Phases
@@ -237,5 +286,13 @@ redeploy the previous images; no data changes.
 | Phase | Title | Status | Tasks |
 | --- | --- | --- | --- |
 | 01 | Wait for availability and keep the cause | done | 12/12 |
+| 02 | Keep third-party text inside the fetcher | done | 8/8 |
 
 ## Decision log
+
+- 2026-12-17 · Assumption on yt-dlp's non-HTTP text found wrong in PR #8's review (finding P1): raw exception text, including redirect URLs, reached jobs. Added R9, R10, D7, D8 and phase 02; design review due again.
+- 2026-12-18 · Design review round 3: yt-dlp's messages go to a DEBUG logger instead of being discarded (D8, R10); D6 names the code for other handler failures; D7 exempts the guard's text; Rollout rewritten.
+- 2026-12-18 · Design review round 4: R11 and D9 catch failures after streaming starts (signed URLs in tracebacks); D7 names the fallbacks; R10's level fixed; Rollout re-checks stored job errors.
+- 2026-12-18 · During phase 02's apply: R11's scenario uses a redirect to another scheme (a refused connection's text holds no URL with yt-dlp's requests handler); D7 names the last *yt-dlp* exception in the chain, the outer exception only when none is.
+- 2026-12-18 · Impl review round 1: D9 also classifies body reads (`_read`), since a dropped or stalled read is not a bug.
+- 2026-12-18 · Impl review round 2: the parent logs a deadline kill after streaming starts (D9); `too_long` rounds its duration up.

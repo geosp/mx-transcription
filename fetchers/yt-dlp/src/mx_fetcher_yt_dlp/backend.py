@@ -91,20 +91,38 @@ def _http_detail(err: BaseException, url: str | None) -> str:
     return f"HTTP {status} from {host}" if host else f"HTTP {status}"
 
 
+class _YtDlpLogger:
+    """yt-dlp's own messages, logged at DEBUG only: they can hold full URLs (R10, D8).
+
+    With a logger set, yt-dlp prints nothing itself and still raises its errors.
+    """
+
+    _log = logging.getLogger("mx_fetcher_yt_dlp.yt_dlp")
+
+    def debug(self, msg: str) -> None:
+        self._log.debug("%s", msg)
+
+    info = warning = error = debug
+
+
 def _classify(exc: BaseException, url: str | None = None) -> FetchError:
-    """Map a yt-dlp or network failure onto a stable code, keeping its cause as detail.
+    """Map a yt-dlp or network failure onto a stable code and a detail the fetcher writes.
 
     `url` names the request that failed when the exception does not carry it (the media
-    host often differs from the page host).
+    host often differs from the page host). Third-party text only chooses the code: yt-dlp's
+    messages can hold full URLs, a redirect target's query included (PR #8, R9).
     """
     pending = [exc]
     seen: set[int] = set()
     transient = False
+    named = exc  # the last yt-dlp exception the walk visits names a fallback's cause (D7)
     while pending:
         err = pending.pop()
         if id(err) in seen:
             continue
         seen.add(id(err))
+        if type(err).__module__.startswith("yt_dlp."):
+            named = err
         if isinstance(err, RefusedAddressError):
             # The guard's text names the address: the server logs it and returns a fixed
             # text instead (server._error, R5).
@@ -133,7 +151,7 @@ def _classify(exc: BaseException, url: str | None = None) -> FetchError:
         ):
             if isinstance(cause, BaseException):
                 pending.append(cause)
-    msg = str(exc).lower()
+    msg = str(exc).lower()  # chooses the code only, never the detail
     # Some extractors discard the exception chain when converting errors to DownloadError.
     if transient or re.search(
         r"http error (?:5[0-9]{2}|429|408)\b|connection (?:refused|reset)|timed out"
@@ -141,9 +159,10 @@ def _classify(exc: BaseException, url: str | None = None) -> FetchError:
         msg,
     ):
         return FetchError("timeout", "temporary origin failure")
+    cause = type(named).__name__
     if "unsupported url" in msg or "no formats" in msg or "not supported" in msg:
-        return FetchError("unsupported_url", msg[:300])
-    return FetchError("unavailable", msg[:300])
+        return FetchError("unsupported_url", f"the site or its media is not supported ({cause})")
+    return FetchError("unavailable", f"the site or its media is unavailable ({cause})")
 
 
 def _is_playlist(info: dict[str, Any]) -> bool:
@@ -257,6 +276,7 @@ class YtDlpBackend:
             "proxy": "",
             "socket_timeout": 30,
             "http_headers": {"User-Agent": "mx-transcription-fetcher/0.1"},
+            "logger": _YtDlpLogger(),
         }
         # yt-dlp stays open until the stream ends: ranged reads make further requests.
         ydl = SingleMediaDL(opts)
@@ -270,7 +290,10 @@ class YtDlpBackend:
                 raise FetchError("live_stream", "live media is refused")
             duration = info.get("duration")
             if duration is not None and float(duration) > max_duration_seconds:
-                raise FetchError("too_long", f"duration {duration}s exceeds the limit")
+                raise FetchError(
+                    "too_long",
+                    f"duration {_seconds(float(duration))}s exceeds the limit",
+                )
             fmt = _select_format(info)
             ext = str(fmt.get("ext") or "mp4")
             head = MediaHead(
@@ -358,6 +381,22 @@ def _request(
         raise _classify(exc, url) from exc
 
 
+def _seconds(value: float) -> str:
+    """A duration to one decimal, rounded up so it never reads as within a limit it exceeds."""
+    if not math.isfinite(value):
+        return str(value)
+    return f"{math.ceil(value * 10) / 10:.1f}".removesuffix(".0")
+
+
+def _read(response: Any, url: str) -> bytes:
+    """One chunk of the body; a dropped or stalled read fails with a code like a request (R11)."""
+    try:
+        data: bytes = response.read(_CHUNK)
+    except Exception as exc:
+        raise _classify(exc, url) from exc
+    return data
+
+
 def _total_size(content_range: str | None) -> int | None:
     match = re.fullmatch(r"\s*bytes\s+\d+-\d+/(\d+)\s*", content_range or "")
     return int(match.group(1)) if match else None
@@ -378,7 +417,7 @@ def _media_chunks(
             total = _total_size(response.headers.get("Content-Range"))
         got = 0
         try:
-            while chunk := response.read(_CHUNK):
+            while chunk := _read(response, url):
                 got += len(chunk)
                 yield chunk
         finally:

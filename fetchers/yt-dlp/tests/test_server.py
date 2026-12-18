@@ -165,8 +165,49 @@ WAV = _make_wav()
 REFUSED = "127.0.0.2"  # a loopback address only the `refusing_guard` fixture refuses
 
 
+SUBMITTED_SECRET = "submitted-secret-456"  # lowercase: the old fallback lowercased its text
+REDIRECT_SECRET = "redirect-secret-123"
+SIGNED_SECRET = "signed-secret-789"
+STALL_RELEASE = threading.Event()
+
+
 class _MediaHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
+        if self.path.startswith("/landing"):  # a page yt-dlp's generic extractor can't use
+            html = b"<html><body>no media here</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+        if self.path == "/start":  # to an unsupported page, with a secret the client never sent
+            self.send_response(302)
+            self.send_header("Location", f"/landing?token={REDIRECT_SECRET}")
+            self.end_headers()
+            return
+        if self.path == "/stall.wav":  # starts the body, then stalls past the deadline
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(WAV)))
+            self.end_headers()
+            self.wfile.write(WAV[:64])
+            self.wfile.flush()
+            STALL_RELEASE.wait(15)
+            return
+        if self.path == "/short.wav":  # promises more bytes than it sends, then hangs up
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(WAV) + 100_000))
+            self.end_headers()
+            self.wfile.write(WAV)
+            self.close_connection = True
+            return
+        if self.path.startswith("/other-scheme"):  # a media host sending a signed URL elsewhere
+            self.send_response(302)
+            self.send_header("Location", f"ftp://media.example.net/a.webm?sig={SIGNED_SECRET}")
+            self.end_headers()
+            return
         if self.path == "/temporary.wav":
             self.send_error(503)
             return
@@ -261,6 +302,180 @@ def test_a_refused_address_never_leaves_the_fetcher(
     assert response.json() == {"code": "refused_address", "detail": REFUSED_DETAIL}
     assert REFUSED not in response.text
     assert "fetch failed: refused_address" in caplog.text and REFUSED in caplog.text
+
+
+# --- third-party text stays inside the fetcher (R9, R10, R11) --------------------
+
+
+def _open(url: str) -> FetchError:
+    with pytest.raises(FetchError) as excinfo:
+        YtDlpBackend(timeout_sec=30, allow_private=True).open(
+            url, max_bytes=10_000_000, max_duration_seconds=600
+        )
+    return excinfo.value
+
+
+def test_an_unsupported_page_keeps_the_submitted_query_out_of_the_detail(
+    media_server: str,
+) -> None:
+    # PR #8, P1: yt-dlp's `UnsupportedError` names the whole URL, query included.
+    error = _open(media_server.replace("/clip.wav", f"/landing?sig={SUBMITTED_SECRET}"))
+    assert error.code == "unsupported_url"
+    assert str(error) == "the site or its media is not supported (UnsupportedError)"
+
+
+def test_a_redirect_to_an_unsupported_page_keeps_its_query_out_of_the_detail(
+    media_server: str,
+) -> None:
+    # The generic extractor follows the redirect and gives up on the target's full URL.
+    error = _open(media_server.replace("/clip.wav", "/start"))
+    assert error.code == "unsupported_url"
+    assert REDIRECT_SECRET not in str(error)
+
+
+def test_a_media_request_error_keeps_the_signed_url_out_of_the_detail(media_server: str) -> None:
+    # A real yt-dlp `RequestError`: requests refuses the ftp:// target, naming it in full.
+    from yt_dlp import YoutubeDL  # type: ignore[import-untyped]
+
+    from mx_fetcher_yt_dlp.backend import _request
+
+    with YoutubeDL({"quiet": True}) as ydl, pytest.raises(FetchError) as excinfo:
+        _request(ydl, media_server.replace("/clip.wav", "/other-scheme"), {}, None)
+    assert excinfo.value.code == "unavailable"
+    assert str(excinfo.value) == "the site or its media is unavailable (RequestError)"
+
+
+def test_the_fetch_subprocess_keeps_third_party_text_inside(
+    media_server: str,
+    caplog: pytest.LogCaptureFixture,
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # R9 and R10 across the boundary: the response, the WARNING line and the subprocess's
+    # stderr (yt-dlp printed its own "ERROR: Unsupported URL: <url>" there).
+    from mx_fetcher_yt_dlp.process import fetch_process
+
+    monkeypatch.setenv("LOG_LEVEL", "INFO")
+    app = create_app(lambda request: fetch_process(request, 10, True), api_key=KEY)
+    with caplog.at_level("WARNING", logger="mx_fetcher_yt_dlp.server"):
+        response = TestClient(app).post(
+            "/v1/fetch",
+            json=body(media_server.replace("/clip.wav", "/start")),
+            headers={"Authorization": f"Bearer {KEY}"},
+        )
+    stderr = capfd.readouterr().err
+    assert response.status_code == 415
+    assert response.json() == {
+        "code": "unsupported_url",
+        "detail": "the site or its media is not supported (UnsupportedError)",
+    }
+    assert "fetch failed: unsupported_url" in caplog.text
+    assert REDIRECT_SECRET not in caplog.text
+    assert REDIRECT_SECRET not in stderr
+
+
+def test_debug_shows_yt_dlps_own_messages(
+    media_server: str, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # R10: an operator chasing a non-HTTP failure turns on DEBUG and sees yt-dlp's reason.
+    from mx_fetcher_yt_dlp.process import fetch_process
+
+    monkeypatch.setenv("LOG_LEVEL", "DEBUG")
+    app = create_app(lambda request: fetch_process(request, 10, True), api_key=KEY)
+    response = TestClient(app).post(
+        "/v1/fetch",
+        json=body(media_server.replace("/clip.wav", "/start")),
+        headers={"Authorization": f"Bearer {KEY}"},
+    )
+    assert response.json()["code"] == "unsupported_url"
+    assert f"Unsupported URL: {media_server.replace('/clip.wav', '/landing')}" in (
+        capfd.readouterr().err
+    )
+
+
+def test_a_failure_after_streaming_starts_logs_without_a_traceback(media_server: str) -> None:
+    # R11: a later piece that fails printed a chained traceback with yt-dlp's text in it.
+    later_piece = media_server.replace("/clip.wav", "/other-scheme")
+    script = f"""
+import json, sys
+from yt_dlp import YoutubeDL
+from mx_fetcher_yt_dlp import process
+from mx_fetcher_yt_dlp.backend import MediaHead, _request
+
+class Backend:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def open(self, **request):
+        def chunks():
+            yield b"first piece"
+            _request(YoutubeDL({{"quiet": True}}), {later_piece!r}, {{}}, (11, 20))
+        return MediaHead("clip.webm", "audio/webm", None), chunks()
+
+process.YtDlpBackend = Backend
+process._run()
+"""
+    request = {"url": media_server, "max_bytes": 100, "max_duration_seconds": 60.0}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        input=json.dumps({**request, "allow_private": True, "timeout_sec": 10}),
+        capture_output=True,
+        text=True,
+        env={**os.environ, "LOG_LEVEL": "INFO"},
+    )
+    assert result.returncode == 1  # the parent still sees the stream stop short
+    assert result.stdout.endswith("first piece")
+    assert "Traceback" not in result.stderr
+    assert SIGNED_SECRET not in result.stderr
+    assert (
+        "WARNING:mx_fetcher_yt_dlp.process:fetch failed after streaming started: unavailable "
+        "(the site or its media is unavailable (RequestError))"
+    ) in result.stderr
+
+
+def test_a_body_cut_short_while_streaming_is_logged_without_a_traceback(
+    media_server: str, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # R11 through the real `python -m` subprocess: reading the body fails, not a request.
+    from mx_fetcher_yt_dlp.process import fetch_process
+
+    monkeypatch.setenv("LOG_LEVEL", "INFO")
+    app = create_app(lambda request: fetch_process(request, 10, True), api_key=KEY)
+    with pytest.raises(RuntimeError, match="stopped before completing the stream"):
+        TestClient(app).post(
+            "/v1/fetch",
+            json=body(media_server.replace("/clip.wav", "/short.wav"), max_bytes=1_000_000),
+            headers={"Authorization": f"Bearer {KEY}"},
+        )
+    stderr = capfd.readouterr().err
+    assert "Traceback" not in stderr
+    assert (
+        "WARNING:mx_fetcher_yt_dlp.process:fetch failed after streaming started: timeout "
+        "(temporary origin failure)"
+    ) in stderr
+
+
+def test_a_deadline_after_streaming_starts_is_logged_as_timeout(
+    media_server: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # R11: the parent's timer always fires before the child's own check, so the parent logs.
+    from mx_fetcher_yt_dlp.process import fetch_process
+
+    STALL_RELEASE.clear()
+    app = create_app(lambda request: fetch_process(request, 5, True), api_key=KEY)
+    try:
+        with (
+            caplog.at_level("WARNING", logger="mx_fetcher_yt_dlp.process"),
+            pytest.raises(RuntimeError, match="stopped before completing the stream"),
+        ):
+            TestClient(app).post(
+                "/v1/fetch",
+                json=body(media_server.replace("/clip.wav", "/stall.wav"), max_bytes=1_000_000),
+                headers={"Authorization": f"Bearer {KEY}"},
+            )
+    finally:
+        STALL_RELEASE.set()
+    assert "fetch failed after streaming started: timeout (fetch deadline exceeded)" in caplog.text
 
 
 def test_backend_refuses_loopback_with_guard_active(media_server: str) -> None:
@@ -361,6 +576,10 @@ def test_subprocess_logs_only_the_package_to_stderr() -> None:
         "_configure_logging()\n"
         "logging.getLogger('mx_fetcher_yt_dlp.backend').info('waiting 5.5s')\n"
         "logging.getLogger('urllib3.connectionpool').debug('GET /videoplayback?sig=secret')\n"
+        # urllib3 logs this WARNING with the full URL; its own NullHandler keeps Python's
+        # last-resort handler from printing it (impl review J3). This guards that.
+        "logging.getLogger('urllib3.connection').warning('Failed to parse headers "
+        "(url=https://media.example.net/a?sig=warned-secret)')\n"
     )
     result = subprocess.run(
         [sys.executable, "-c", script],
@@ -372,6 +591,7 @@ def test_subprocess_logs_only_the_package_to_stderr() -> None:
     assert result.stdout == ""
     assert "INFO:mx_fetcher_yt_dlp.backend:waiting 5.5s" in result.stderr
     assert "sig=secret" not in result.stderr
+    assert "warned-secret" not in result.stderr
 
 
 def test_the_fetch_subprocess_sets_up_logging_first(monkeypatch: pytest.MonkeyPatch) -> None:

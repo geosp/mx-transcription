@@ -102,3 +102,104 @@ Evidence (I20):
 - Task 3.1 (2026-12-17, before the round-1 fixes): core ruff, mypy src, pytest 213 passed; fetcher ruff, mypy src, pytest 80 passed, `mypy src tests` 7 errors (main: 13).
 - Task 3.2 (2026-12-17 23:09–23:10 EST): fetcher and cpu-worker images rebuilt and restarted; job `23c47e5e277443c3883c7e69c45d1b65` for `https://www.youtube.com/watch?v=9VuKHN-Kkvg` went downloading → complete; fetcher log: `INFO:mx_fetcher_yt_dlp.backend:waiting 5.4s for the media to become available`, then `POST /v1/fetch` 200.
 - After the round-1 fixes: core pytest 215 passed; fetcher pytest 85 passed, `mypy src tests` 7 errors; each fix's test fails with the fix reverted (I3, I4, I5, I6, I7, I11, I12, I18, I21; I14 by the leak check on the old test).
+
+## 2026-12-17 · plan updated · phase 02 added
+PR #8 review finding P1 (raw yt-dlp exception text, including redirect URLs, crossed the fetcher boundary into jobs) verified against yt-dlp 2026.12.12 and reproduced with a local redirect (notes.md#d7). The engineer asked for the remediation through the existing plan: R9, R10, D7, D8 and phase 02 added, the wrong Assumption struck, design review due again.
+
+## 2026-12-17 · design-review · whole plan · round 3 · changes-requested
+Reviewers: fresh reader ✅ · codebase fit ✅ · zoom out ✅ (round 3: phase 02 changed the design after approval; reports kept outside the plan folder until all three finished)
+
+| ID | Sev | Lens | Finding | Resolution |
+| --- | --- | --- | --- | --- |
+| G1 | Major | codebase fit, zoom out | R10/D7/D8: phase 02 removes the last record of yt-dlp's reason for a non-HTTP failure (most YouTube refusals are `ExtractorError`), and Risks doesn't say so | fixed: D8 and R10 log yt-dlp's messages at DEBUG (engineer's choice); Risks, phase 02 Goal and tasks 2.2/2.3, notes.md#d8 |
+| G2 | Major | zoom out | Rollout & rollback not updated: the image tag is overwritten so "previous images" is phase 01's leaky build; phase 01 must not ship alone; jobs failed since phase 01's local deploy may hold yt-dlp text; only the fetcher changes | fixed: Rollout & rollback rewritten (PR #8 carries both phases, rollback from `main`); Impact › Data records the 2026-12-18 job check (3 jobs, none with a detail) |
+| G3 | Major | fresh reader | D6 vs D7/R9: unclear whether the guard's text counts as third-party; read literally, D7 removes the address from the log R5 relies on | fixed: D7 says the guard's text is the fetcher's own and stays the `refused_address` detail |
+| G4 | Major | fresh reader | Frontmatter `status: implemented`, `approved` while phase 02 is draft and the review is due | fixed: plan `status: in-progress`; phase 02 awaits its own approval |
+| G5 | Major | fresh reader | D6: which code a non-guard handler failure gets, and whether losing its retry is intended, is unstated | fixed: D6 names the fallback code and says it is not retried, by intent |
+| G6 | Nit | all three | D7: which exception in the chain gives the type name | fixed: D7 and task 2.1 name the deepest exception in the chain |
+| G7 | Nit | codebase fit | Task 2.1 puts `too_long` under `_classify`; it is raised in `open` | fixed: task 2.1 puts `too_long` in `YtDlpBackend.open` |
+| G8 | Nit | codebase fit | Task 2.1 "a fixed phrase per code": only the two `msg[:300]` fallbacks change | fixed: task 2.1 changes only the two `msg[:300]` fallbacks |
+| G9 | Nit | codebase fit, zoom out | Task 3.2 rebuilds the cpu worker, which phase 02 doesn't change | fixed: task 3.2 rebuilds the fetcher only; Rollout says phase 02 changes only the fetcher |
+| G10 | Nit | zoom out | R9 scenario 1: the job already returns the submitted URL as `source.url`; only the error is protected | fixed: R9 scoped to the job error message; Non-goals note `source.url` |
+| G11 | Nit | fresh reader | Summary: never says what R10 does; the refused_address claim is broader than R8; non-HTTP detail format missing | fixed: Summary names R10, the detail format, and "before streaming" |
+| G12 | Nit | fresh reader | R9 "from its classification" doesn't fit R2's computed wait | fixed: R9 says "composed by the fetcher" |
+| G13 | Nit | fresh reader | D8 links no evidence | fixed: D8 links notes.md#d8 |
+| G14 | Nit | fresh reader | Assumption on `270a8a4` is historical; no base for phase 02 | fixed: the historical assumption removed; `/impl-plan start` sets phase 02's base |
+| G15 | Nit | fresh reader | Rollout has no post-deploy check for R9/R10 | fixed: Rollout and task 3.2 add the made-up-token check |
+| G16 | Nit | fresh reader | Readability: R8 phrasing, R9 scenario scope wording, D1 logging inside the sleep decision, D4 crash sentence, Risks bullet 1 length, main-risk mitigation stated three times | fixed for R9 scenario scope; accepted for the rest: wording only, no reader was misled |
+| G17 | Nit | fresh reader | Terms: `unexpected_errors`, `FetchError`, request-validation replies, "PR #8"/"P1", D1's rounding | fixed for PR #8 (Summary introduces it); accepted for the rest: notes.md explains them |
+| G18 | Nit | zoom out | Phase 02 Goal doesn't state the R10 trade-off | fixed: phase 02 Goal states the trade-off |
+
+## 2026-12-18 · design-review · whole plan · round 4 · changes-requested
+Reviewers: fresh reader ✅ · codebase fit ✅ · zoom out ✅ (all three lenses: the plan is `rigorous` with no review profile)
+
+| ID | Sev | Lens | Finding | Resolution |
+| --- | --- | --- | --- | --- |
+| H1 | Major | fresh reader | D6/D7: `_classify`'s fallbacks never introduced; which of `unavailable`/`unsupported_url` applies when is unstated | fixed: D7 names the fallbacks and when each applies |
+| H2 | Major | fresh reader | R9/D7: the full set of fetcher-written details is never listed, so R9 can't be checked | fixed: notes.md#d7 lists every detail; R9 links it |
+| H3 | Major | fresh reader | What changes lists only phase 01 | fixed: What changes has the phase 02 bullet |
+| H4 | Major | fresh reader (Nit: codebase fit, zoom out) | R10 "Below the DEBUG log level" says the reverse of the intent | fixed: R10 says "above DEBUG (INFO by default)" |
+| H5 | Major | codebase fit | A failure after streaming starts escapes `_run`'s loop and prints a traceback at any level; a later piece's connection error carries urllib3's `Max retries exceeded with url: <path and query>`, putting signed media URLs in the container log; Risks calls such crashes bugs | fixed: R11, D9, Risks, notes.md#d9, phase 02 tasks 1.1 and 2.4 (engineer's choice) |
+| H6 | Major | zoom out | Impact › Data's job check is one point in time while phase 01's leaky build still runs; nothing re-checks after the redeploy or says what to do with hits | fixed: Rollout and phase 02 task 3.2 re-run the stored-job check and cut hits back to the code |
+| H7 | Nit | codebase fit | Task 1.1: base lowercases the leaked text, so an uppercase secret passes on base | fixed: task 1.1 uses lowercase secrets |
+| H8 | Nit | codebase fit | R10/notes.md#d8: `deprecated_feature` writes to stderr even with a logger | contested: `deprecated_feature` uses `to_stderr`, which goes to the logger when one is set (YoutubeDL.py:1162-1165) |
+| H9 | Nit | zoom out | D7 "deepest exception" has no tie-break when the walk branches | fixed: D7 and task 2.1 name the last exception the chain walk visits |
+| H10 | Nit | fresh reader | R9 "failure log" undefined; Rollout's token check holds only at INFO | fixed: R9 names the WARNING lines; Rollout checks at INFO |
+| H11 | Nit | fresh reader | Links: "which R8 restores" implies redirect refusals once worked | fixed: Links say R8 extends `refused_address` to redirects and media hosts |
+| H12 | Nit | fresh reader | Summary: refusals also misclassified, not only crashed; after-streaming 403s still bare; phase 01 done | accepted: wording; the Summary is at its budget |
+| H13 | Nit | fresh reader | Terms: transport error, handler failure, "finding P1", yt-dlp exception types, which process reads `LOG_LEVEL` | accepted: notes.md explains them |
+| H14 | Nit | fresh reader | Readability: R5/R8/R10 scenarios add rules, D6/D7 sentences dense, Rollout and Assumptions restate facts, R9 scenario 3 vague | accepted: wording only |
+| H15 | Nit | fresh reader | R7/D5: which attempt's detail a thrice-retried job keeps | fixed: D5 says a retried job keeps its last attempt's detail |
+
+All Majors fixed (H1–H6), H8 contested, H12–H14 accepted; every reviewer completed, so `design_review` is passed for the plan and phase 02. Plan length stays 15 lines over its 250-line budget: phase 02 added R9–R11 and D7–D9; evidence is already in notes.md.
+
+## 2026-12-18 · approved · phase 02
+Gate `approve` passed after design review round 4.
+
+## 2026-12-18 · started · phase 02
+On `fix/7-available-at`, base 5e2cc8b (PR #8's head).
+
+## 2026-12-18 · impl-review · phase 02 · round 1 · changes-requested
+Diff base: 5e2cc8b (working tree). Reviewers: contract ✅ · failure ✅ · scope ✅
+
+| ID | Sev | Lens | Finding | Resolution |
+| --- | --- | --- | --- | --- |
+| J1 | Major | contract, failure, scope | R11/D9: a body read error after streaming starts (reset, read timeout, short body) is not a `FetchError`, so it still prints a traceback and logs no code | fixed: `_read` in backend.py classifies body reads; test_server.py test_a_body_cut_short_while_streaming_is_logged_without_a_traceback (fails without it); D9 updated |
+| J2 | Major | failure | R11/D1: under `python -m`, `process.logger` is `__main__`, so the new line bypasses the package handler (bare text via `logging.lastResort`); the test imports the module and can't see it | fixed: process.py names its logger `mx_fetcher_yt_dlp.process`; same test, run through the real `python -m` subprocess (fails without it) |
+| J3 | Nit | failure | D1 (pre-existing): root has no handler in the subprocess, so urllib3 WARNINGs reach stderr via `lastResort`; `Failed to parse headers (url=…)` holds the full URL | contested: urllib3 gives its logger a `NullHandler`, so `lastResort` never fires; checked, and pinned by test_subprocess_logs_only_the_package_to_stderr |
+| J4 | Nit | contract, failure, scope | R10 INFO test doesn't pin `LOG_LEVEL` | fixed: the R10 INFO test sets `LOG_LEVEL=INFO` |
+| J5 | Nit | contract, failure, scope | README says detail never carries site text, but D3's host is the site's | fixed: README says detail never carries yt-dlp's or the site's message text and names only the host |
+| J6 | Nit | contract, failure | `too_long`'s `:.0f` can print "600s exceeds" a 600 s limit | fixed: one decimal place; test_backend.py test_too_long_never_rounds_down_to_the_limit (fails without it) |
+| J7 | Nit | contract, scope | D8/R10: a few yt-dlp writes bypass the logger (`parse_codecs` "Unknown codec", `warnings.warn`, `to_stdout`); fixed or codec text, no URLs | accepted: fixed or codec text, no URLs; recorded in notes.md#d8 |
+| J8 | Nit | contract, failure, scope | The parent still logs uvicorn's traceback for its `RuntimeError`; untested through `fetch_process` | accepted: the parent's fixed `RuntimeError` text is unchanged by design (D9); now pinned through `fetch_process` by the J1 test |
+| J9 | Nit | failure | `BrokenPipeError` on stdout prints a traceback when the server dies | accepted: only when the server process dies; no third-party text |
+| J10 | Nit | contract | Two failure-log prefixes (`fetch failed:` and `fetch failed after streaming started:`) | accepted: both start `fetch failed`; the second says where |
+| J11 | Nit | contract | `_open` test helper not reused by older tests | accepted: refactoring older tests is out of scope |
+| J12 | Nit | failure | R9 scenario 1 checked at the backend only; R10/R11 tests use a plain `YoutubeDL`, not production options | accepted: scenario 2 covers the same path end to end; the J1 test runs production options |
+| J13 | Nit | scope | `named` starts as the outer exception, so a chain without yt-dlp types names a non-yt-dlp type | accepted: only through `_classify`'s non-yt-dlp callers, which hit fixed phrases first; Decision log wording corrected |
+| J14 | Nit | scope | Nested parentheses in the job error | accepted: cosmetic, well under the cap |
+| J15 | Nit | contract, failure | plan.md Phases table shows 0/8 | fixed: Phases table |
+
+All Majors fixed and pinned by tests that fail without them; every reviewer completed, so `impl_review` is passed.
+
+## 2026-12-18 · impl-review · phase 02 · round 2 · changes-requested
+Diff base: 5e2cc8b (working tree). Reviewers: contract ✅ · failure ✅ · scope ✅ (fresh reviewers; round 1's fixes included)
+
+| ID | Sev | Lens | Finding | Resolution |
+| --- | --- | --- | --- | --- |
+| K1 | Major | failure, scope (Nit: contract) | R11/README: the parent's deadline always fires before the child's, so a deadline hit after streaming starts is killed with no `timeout` line, only the parent's `RuntimeError` | fixed: process.py `chunks()` logs `timeout (fetch deadline exceeded)` when it killed the stream; test_server.py test_a_deadline_after_streaming_starts_is_logged_as_timeout (fails without it); D9 updated |
+| K2 | Nit | contract, failure, scope | J6 reopened: `.1f` still prints "600s exceeds" for 600.04 against 600 | fixed: `_seconds` rounds up to one decimal; test_backend.py test_too_long_never_rounds_down_to_the_limit now uses 600.04 (fails without it) |
+| K3 | Nit | contract, scope | test_server.py's urllib3 comment contradicts J3 | fixed: comment says urllib3's NullHandler stops it and the test guards that |
+| K4 | Nit | contract | README: "a redirect to another scheme is `unsupported_url`" holds for a page, not a media request (`unavailable`) | fixed: README row distinguishes a page redirect (`unsupported_url`) from a media redirect (`unavailable`) |
+| K5 | Nit | contract | `_read` repeats `_request`'s catch-all wrapper; a programming bug in a read reads as `unavailable` | accepted: same wrapper as `_request`, both after the headers, where the core's view is fixed; the type name is still logged |
+| K6 | Nit | contract | R9 scenario 3 and the job-error parts aren't tested end to end | accepted: the core copies `detail` unchanged (fetch_client.py); the live check covered the job |
+| K7 | Nit | contract | Subprocess test setup repeated | accepted: test refactoring out of scope |
+| K8 | Nit | contract | Logger names hard-code the package name | accepted: the explicit name is what keeps the line under the package handler (J2) |
+| K9 | Nit | contract | notes.md#d9 line references stale | fixed: notes.md#d9 line references |
+| K10 | Nit | failure | README "logs every failure" overclaims R4 (request-validation replies aren't logged) | fixed: README says every fetch failure and excludes request-validation replies |
+| K11 | Nit | scope | R2: a wait ending between the two deadlines sleeps and is killed (phase 01's I1) | accepted: phase 01's I1, same gap; `timeout` and retried |
+
+The Major fixed and pinned; every reviewer completed, so `impl_review` is passed. Round 2 is the last round.
+
+## 2026-12-18 · done · phase 02
+Gate `done` passed. Fetcher: 96 tests, ruff, format and `mypy src` clean, `mypy src tests` 7 (as on the base). Core: 215 tests, ruff, format and `mypy src` clean. Live on the rebuilt fetcher: the issue #7 link completed after `waiting 5.3s`; an unsupported URL with a made-up token failed as `unsupported_url: the site or its media is not supported (UnsupportedError)`, with the token in neither the job nor the fetcher log; no stored job error holds yt-dlp text. Reports for design rounds 3–4 and impl rounds 1–2 are in reviews/.

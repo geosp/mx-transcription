@@ -385,3 +385,44 @@ def test_classify_keeps_the_status_of_a_transient_http_error() -> None:
     )
     assert error.code == "timeout"
     assert str(error) == "HTTP 429 from media.example.net"
+
+
+# --- details the fetcher writes itself (R9, D7) -----------------------------------
+
+
+def test_the_fallback_names_the_last_exception_the_walk_visits() -> None:
+    # `report_error` wraps the extractor's error; its text (here a signed URL) stays inside.
+    from yt_dlp.utils import DownloadError, ExtractorError
+
+    from mx_fetcher_yt_dlp.backend import _classify
+
+    inner = ExtractorError("Private video https://media.example.net/a?sig=private-secret")
+    outer = DownloadError("ERROR: " + str(inner), (type(inner), inner, None))
+    error = _classify(outer)
+    assert error.code == "unavailable"
+    assert str(error) == "the site or its media is unavailable (ExtractorError)"
+
+
+def test_too_long_prints_the_parsed_duration(monkeypatch: pytest.MonkeyPatch) -> None:
+    class LongYdl(_MediaYdl):
+        def extract_info(self, url: str, download: bool, process: bool) -> dict[str, Any]:
+            return {**super().extract_info(url, download, process), "duration": " 7200\n"}
+
+    monkeypatch.setattr("mx_fetcher_yt_dlp.backend.check_host", lambda host: None)
+    monkeypatch.setattr("mx_fetcher_yt_dlp.backend.SingleMediaDL", LongYdl)
+    with pytest.raises(FetchError) as excinfo:
+        YtDlpBackend(timeout_sec=30).open(URL, max_bytes=10, max_duration_seconds=600)
+    assert excinfo.value.code == "too_long"
+    assert str(excinfo.value) == "duration 7200s exceeds the limit"
+
+
+def test_too_long_never_rounds_down_to_the_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    class LongYdl(_MediaYdl):
+        def extract_info(self, url: str, download: bool, process: bool) -> dict[str, Any]:
+            return {**super().extract_info(url, download, process), "duration": 600.04}
+
+    monkeypatch.setattr("mx_fetcher_yt_dlp.backend.check_host", lambda host: None)
+    monkeypatch.setattr("mx_fetcher_yt_dlp.backend.SingleMediaDL", LongYdl)
+    with pytest.raises(FetchError) as excinfo:
+        YtDlpBackend(timeout_sec=30).open(URL, max_bytes=10, max_duration_seconds=600)
+    assert str(excinfo.value) == "duration 600.1s exceeds the limit"  # rounded up
