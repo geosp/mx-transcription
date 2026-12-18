@@ -1,13 +1,13 @@
 ---
 title: Wait for YouTube media to become available before fetching it
-status: implemented
+status: closed
 created: 2026-12-17
 updated: 2026-12-18
 risk: rigorous
 triggers: [security]
 design_review: { status: passed, rounds: 4, last: 2026-12-18 }
 approved: 2026-12-17
-adr_review: null
+adr_review: 2026-12-18
 ---
 
 # Wait for YouTube media to become available before fetching it

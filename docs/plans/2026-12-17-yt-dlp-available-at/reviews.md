@@ -203,3 +203,6 @@ The Major fixed and pinned; every reviewer completed, so `impl_review` is passed
 
 ## 2026-12-18 · done · phase 02
 Gate `done` passed. Fetcher: 96 tests, ruff, format and `mypy src` clean, `mypy src tests` 7 (as on the base). Core: 215 tests, ruff, format and `mypy src` clean. Live on the rebuilt fetcher: the issue #7 link completed after `waiting 5.3s`; an unsupported URL with a made-up token failed as `unsupported_url: the site or its media is not supported (UnsupportedError)`, with the token in neither the job nor the fetcher log; no stored job error holds yt-dlp text. Reports for design rounds 3–4 and impl rounds 1–2 are in reviews/.
+
+## 2026-12-18 · ADR review
+ADRs in force reviewed: none (the repository had no ADR directory). Created: `docs/adrs/0001-fetcher-failure-details-are-written-by-the-fetcher.md`, from D3, D4, D7 and D8, confirmed by the engineer. The other decisions are tactical (the `available_at` wait, the timeout code, guard-error discovery, the core's message format). Plan closed after PR #8 merged.
