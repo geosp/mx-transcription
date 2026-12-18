@@ -7,9 +7,13 @@ only on the info dict. Multi-format pools keep their codec fields and stay stric
 
 from __future__ import annotations
 
+import io
+import math
 from typing import Any
 
 import pytest
+from yt_dlp.networking import Response  # type: ignore[import-untyped]
+from yt_dlp.networking.exceptions import HTTPError  # type: ignore[import-untyped]
 
 from mx_fetcher_yt_dlp.backend import FetchError, YtDlpBackend, _is_playlist, _select_format
 
@@ -145,6 +149,7 @@ def test_rejects_playlist_before_yt_dlp_processes_entries() -> None:
 # -- Ranged reads (issue #5) ---------------------------------------------------------------
 
 MEDIA = bytes(range(256)) * 40  # 10240 bytes
+MEDIA_URL = "https://media.example.net/a.webm?sig=secret"  # its own host, as on YouTube
 
 
 class _Response:
@@ -164,6 +169,7 @@ class _MediaYdl:
 
     honour_ranges = True
     piece: int | None = 4096
+    last: _MediaYdl
 
     def __init__(self, opts: dict[str, Any]) -> None:
         self.ranges: list[str | None] = []
@@ -174,7 +180,7 @@ class _MediaYdl:
         self.closed = True
 
     def extract_info(self, url: str, download: bool, process: bool) -> dict[str, Any]:
-        fmt: dict[str, Any] = {"url": f"{URL}/a.webm", "ext": "webm", "vcodec": "none",
+        fmt: dict[str, Any] = {"url": MEDIA_URL, "ext": "webm", "vcodec": "none",
                                "acodec": "opus", "http_headers": {"X-Format": "1"}}  # fmt: skip
         if self.piece is not None:
             fmt["downloader_options"] = {"http_chunk_size": self.piece}
@@ -237,3 +243,186 @@ def test_the_deadline_holds_across_ranges(media_ydl: type[_MediaYdl]) -> None:
     with pytest.raises(FetchError) as excinfo:
         _fetch(timeout_sec=0)
     assert excinfo.value.code == "timeout"
+
+
+# -- available_at and failure detail (issue #7) ---------------------------------------------
+
+
+class _Clock:
+    """Stands in for the `time` module: sleeping advances both clocks, instantly."""
+
+    def __init__(self) -> None:
+        self.wall = 1_000_000.0
+        self.mono = 50.0
+        self.slept: list[float] = []
+
+    def time(self) -> float:
+        return self.wall
+
+    def monotonic(self) -> float:
+        return self.mono
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.wall += seconds
+        self.mono += seconds
+
+
+@pytest.fixture()
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    fake = _Clock()
+    monkeypatch.setattr("mx_fetcher_yt_dlp.backend.time", fake)
+    return fake
+
+
+class _LateYdl(_MediaYdl):
+    """A YouTube-like format whose URL answers 403 until its `available_at`."""
+
+    clock: _Clock
+    available_in: float | None = 4.5
+
+    def extract_info(self, url: str, download: bool, process: bool) -> dict[str, Any]:
+        info = super().extract_info(url, download, process)
+        self.available_at = 0.0
+        self.requested_at: list[float] = []
+        if self.available_in is not None:
+            self.available_at = self.clock.time() + self.available_in
+            info["formats"][0]["available_at"] = self.available_at
+        return info
+
+    def urlopen(self, request: Any) -> _Response:
+        self.requested_at.append(self.clock.time())
+        if self.clock.time() < self.available_at:
+            raise HTTPError(Response(io.BytesIO(), request.url, {}, status=403))
+        return super().urlopen(request)
+
+
+@pytest.fixture()
+def late_ydl(
+    media_ydl: type[_MediaYdl], clock: _Clock, monkeypatch: pytest.MonkeyPatch
+) -> type[_LateYdl]:
+    monkeypatch.setattr("mx_fetcher_yt_dlp.backend.SingleMediaDL", _LateYdl)
+    monkeypatch.setattr(_LateYdl, "clock", clock, raising=False)
+    monkeypatch.setattr(_LateYdl, "available_in", 4.5)
+    return _LateYdl
+
+
+def _late(ydl: type[_LateYdl]) -> _LateYdl:
+    last = ydl.last
+    assert isinstance(last, _LateYdl)
+    return last
+
+
+def test_media_is_requested_only_once_the_format_is_available(
+    late_ydl: type[_LateYdl], clock: _Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("INFO", logger="mx_fetcher_yt_dlp.backend"):
+        assert _fetch() == MEDIA
+    assert clock.slept == [pytest.approx(5.5)]  # 4.5 s ahead, plus the 1 s margin (R1)
+    assert "waiting 5.5s for the media to become available" in caplog.text  # D1
+    fetch = _late(late_ydl)
+    assert fetch.requested_at[0] >= fetch.available_at + 1
+    assert late_ydl.last.ranges[0] == "bytes=0-4095"  # the first request was not refused
+
+
+def test_a_format_that_just_became_available_still_gets_the_margin(
+    late_ydl: type[_LateYdl], clock: _Clock
+) -> None:
+    late_ydl.available_in = -0.5
+    assert _fetch() == MEDIA
+    assert clock.slept == [pytest.approx(0.5)]
+
+
+@pytest.mark.parametrize("available_in", [-2.0, None, math.nan])
+def test_a_format_already_available_is_requested_at_once(
+    late_ydl: type[_LateYdl], clock: _Clock, available_in: float | None
+) -> None:
+    late_ydl.available_in = available_in  # passed over 1 s ago, missing, or not a number
+    assert _fetch() == MEDIA
+    assert clock.slept == []
+
+
+def test_a_wait_past_the_deadline_fails_as_timeout(late_ydl: type[_LateYdl], clock: _Clock) -> None:
+    late_ydl.available_in = 60
+    with pytest.raises(FetchError) as excinfo:
+        _fetch(timeout_sec=30)
+    assert excinfo.value.code == "timeout"
+    assert str(excinfo.value) == "media becomes available in 61.0s, past the deadline"  # R2
+    assert clock.slept == []
+    assert late_ydl.last.ranges == []  # no media request was made
+    assert late_ydl.last.closed
+
+
+def test_a_refused_media_request_names_the_status_and_the_media_host(
+    late_ydl: type[_LateYdl], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Without the wait, the media host's 403 must survive as the failure's detail.
+    monkeypatch.setattr("mx_fetcher_yt_dlp.backend._wait_until_available", lambda f, d: None)
+    with pytest.raises(FetchError) as excinfo:
+        _fetch()
+    assert excinfo.value.code == "unavailable"
+    assert str(excinfo.value) == "HTTP 403 from media.example.net"  # the media host, no query
+
+
+def test_an_http_error_without_a_url_names_the_requested_host() -> None:
+    # The request URL `_request` passes is the fallback when the error carries none.
+    from mx_fetcher_yt_dlp.backend import _request
+
+    class RefusingYdl:
+        def urlopen(self, request: Any) -> Any:
+            raise HTTPError(Response(io.BytesIO(), "", {}, status=403))
+
+    with pytest.raises(FetchError) as excinfo:
+        _request(RefusingYdl(), MEDIA_URL, {}, None)
+    assert str(excinfo.value) == "HTTP 403 from media.example.net"
+
+
+def test_classify_keeps_the_status_of_a_transient_http_error() -> None:
+    from mx_fetcher_yt_dlp.backend import _classify
+
+    error = _classify(
+        HTTPError(Response(io.BytesIO(), "https://media.example.net/a", {}, status=429))
+    )
+    assert error.code == "timeout"
+    assert str(error) == "HTTP 429 from media.example.net"
+
+
+# --- details the fetcher writes itself (R9, D7) -----------------------------------
+
+
+def test_the_fallback_names_the_last_exception_the_walk_visits() -> None:
+    # `report_error` wraps the extractor's error; its text (here a signed URL) stays inside.
+    from yt_dlp.utils import DownloadError, ExtractorError
+
+    from mx_fetcher_yt_dlp.backend import _classify
+
+    inner = ExtractorError("Private video https://media.example.net/a?sig=private-secret")
+    outer = DownloadError("ERROR: " + str(inner), (type(inner), inner, None))
+    error = _classify(outer)
+    assert error.code == "unavailable"
+    assert str(error) == "the site or its media is unavailable (ExtractorError)"
+
+
+def test_too_long_prints_the_parsed_duration(monkeypatch: pytest.MonkeyPatch) -> None:
+    class LongYdl(_MediaYdl):
+        def extract_info(self, url: str, download: bool, process: bool) -> dict[str, Any]:
+            return {**super().extract_info(url, download, process), "duration": " 7200\n"}
+
+    monkeypatch.setattr("mx_fetcher_yt_dlp.backend.check_host", lambda host: None)
+    monkeypatch.setattr("mx_fetcher_yt_dlp.backend.SingleMediaDL", LongYdl)
+    with pytest.raises(FetchError) as excinfo:
+        YtDlpBackend(timeout_sec=30).open(URL, max_bytes=10, max_duration_seconds=600)
+    assert excinfo.value.code == "too_long"
+    assert str(excinfo.value) == "duration 7200s exceeds the limit"
+
+
+def test_too_long_never_rounds_down_to_the_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    class LongYdl(_MediaYdl):
+        def extract_info(self, url: str, download: bool, process: bool) -> dict[str, Any]:
+            return {**super().extract_info(url, download, process), "duration": 600.04}
+
+    monkeypatch.setattr("mx_fetcher_yt_dlp.backend.check_host", lambda host: None)
+    monkeypatch.setattr("mx_fetcher_yt_dlp.backend.SingleMediaDL", LongYdl)
+    with pytest.raises(FetchError) as excinfo:
+        YtDlpBackend(timeout_sec=30).open(URL, max_bytes=10, max_duration_seconds=600)
+    assert str(excinfo.value) == "duration 600.1s exceeds the limit"  # rounded up

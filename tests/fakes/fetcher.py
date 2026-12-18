@@ -72,6 +72,7 @@ class FakeFetcher(httpx.AsyncBaseTransport):
         self.content_type = "audio/wav"
         self.duration: float | None = 1.0
         self.code: str | None = None  # when set, every call fails with this fetcher code
+        self.detail = "nope"  # the failure's detail, sent with `code`
         self.fail_times = 0  # transport-level outages before the next success
         self.chunk_delay: float | None = None  # set to stream slowly, for cancel tests
         self.calls: list[dict[str, Any]] = []
@@ -92,7 +93,9 @@ class FakeFetcher(httpx.AsyncBaseTransport):
             self.fail_times -= 1
             raise httpx.ConnectError("fake fetcher outage", request=request)
         if self.code is not None:
-            return httpx.Response(_STATUS[self.code], json={"code": self.code, "detail": "nope"})
+            return httpx.Response(
+                _STATUS[self.code], json={"code": self.code, "detail": self.detail}
+            )
         headers = {"x-filename": self.filename}
         if self.content_type:
             headers["x-content-type"] = self.content_type

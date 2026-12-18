@@ -1,0 +1,37 @@
+## Implementation review, phase 01 (scope lens): diff f189bae..2e8b050
+
+I found no Blockers and no Majors. Every mechanism holds at the scope the plan promises, and I found no pair of mechanisms that breaks when combined. What follows are mismatches between the code or tests and the contract's wording or scope. Each is rated Nit with the reason.
+
+### What I checked and found sound
+- **Deadline (R2, D2).** It is created once per `open` (`backend.py:242`). The same deadline is checked by `_wait_until_available` (`backend.py:329`) and by `_stream` (`backend.py:303`), so the wait uses up the same fetch budget as extraction and streaming, as notes.md#d1 says. Wall clock is used for the wait and the monotonic clock for the deadline, as the Assumptions say.
+- **Wait placement (R1, D1).** The wait runs once, after format selection and before the first `_request` (`backend.py:284-285`). Later ranged pieces come after it, so they cannot be early. A wait of exactly `<= 0` skips sleeping, which matches the "passed over 1 s ago" case. The R2 `FetchError` raised inside the `try` goes through `ydl.close()` and is re-raised unchanged, because it is not in the classify tuple (`backend.py:286-292`).
+- **Classifying guard refusals (D6, R8).** The `seen` set and the `pending` stack in `_classify` are per call. `unexpected_errors` is walked for every link in the chain (`backend.py:131`). A guard error found anywhere returns before the transient fallback. I checked this against yt-dlp's `RequestDirector.send` and `NoSupportingHandlers` in the venv (`networking/common.py:118-130`, `exceptions.py:30-50`).
+- **Fixed refused-address text (R5, D4).** `_error` is the only exit for both the in-process path and the subprocess path (`server.py:107-111`, used at `server.py:78-80` and `server.py:121-123`). It logs first, then replaces the detail.
+- **300-character cap (R6).** It is applied per response in `FetchClient._failure` (`fetch_client.py:117`), before the `detail != code` check. Temporal passes `ApplicationError.message` through to the job unchanged (`workflows.py:106-110`, `cpu_activities.py:219`), so no second cap or rewording happens.
+- **Test isolation.** The `refusing_guard` fixture restores `connect`, `connect_ex` and `_installed`. `is_refused` is looked up at call time, so the patched lambda applies to both `check_host` and `_guard_addr`.
+- **Task 3.3.** `git log --format=%B f189bae..HEAD` has no `Co-Authored-By` line.
+
+### Nits
+1. `process.py:78` and `backend.py:242` (R2, D2): the parent's kill timer starts when the subprocess is spawned, but the backend's deadline starts later, after interpreter start, the yt-dlp import and reading stdin. So the R2 check allows a few seconds too much. A wait that ends inside that gap sleeps until the parent kills the process, and the response is `timeout` "fetch deadline exceeded" rather than R2's immediate failure with the wait in the detail. That is the vaguer outcome D2 rejected. The code is the same and the gap is about 1-2 s, so it is a Nit. A test would need a subprocess with `timeout_sec` just above `available_at - now`.
+2. `backend.py:329` (R2, D2): the check fails only when the wait itself would pass the deadline. A wait that ends 0.1 s before the deadline sleeps almost the whole budget and is then killed. This matches R2's wording, but D2's reason for not sleeping anyway applies to it as well. It doesn't matter at the 1800 s default.
+3. `backend.py:330` (R2): `f"{wait:.0f}s"` can print "0s" for a wait under 0.5 s that still passes a nearly used-up deadline. This is cosmetic.
+4. `backend.py:90` (R3): when no host can be found, the detail is `HTTP <status>`, not the `HTTP <status> from <host>` that R3 specifies. It should be unreachable for yt-dlp's `HTTPError`, which always carries `response.url`.
+5. `backend.py:82`, tests (task 2.1, D3): the fallback to the request URL that `_request` passes is never tested. Every test `HTTPError` carries a response URL, so dropping the `url` parameter would still pass.
+6. `server.py:110` and `backend.py:143-145` (R5): the R5 protection depends on the code only. Any guard text that reached `msg[:300]` under another code (`unavailable` or `unsupported_url`) would now leave the fetcher, because the subprocess sends `detail`. Before this change the subprocess sent only the code. So the Risks line "D6 misses a refusal … fails with another code, as today" no longer means the address stays inside. I found no current yt-dlp path that puts the guard's text in a message (`NoSupportingHandlers` only counts its unexpected errors), so this can't be verified and is a Nit. The same reasoning covers the README's claim that `detail` "never holds a media URL" for non-HTTP fallback text from `_request`.
+7. `server.py:91` and `process.py:91` (R4, D4): D4 says every fetch failure before streaming leaves through `_error`, and that the crash which bypassed it "is gone". But D6 still lets non-request exceptions crash the subprocess, by design. Those come back as a 500 `RuntimeError` that bypasses `_error`, and no WARNING line with a code is logged. uvicorn logs the traceback at ERROR and the subprocess traceback reaches stderr, so the cause is still visible.
+8. `tests/test_server.py:223-245` (R5, R8): the refused-redirect and fixed-text tests run the backend in-process (`client_for(YtDlpBackend)`). The subprocess path, where the guard's address now crosses the JSON line to the parent, is never exercised for `refused_address`. Guarding a subprocess would also refuse the loopback test origin, so it is hard to test. Both paths end in the same `_error`.
+9. `tests/test_server.py:337-358` (task 1.2, D1): the test calls `_configure_logging()` directly. Removing the call from `_run` (`process.py:35`) would pass every automated test. Only the manual task 3.2 would catch it.
+10. `tests/test_fetch_media.py:344` (R6, R7): R7 is tested at the activity's `ApplicationError` and R6 only at `FetchClient`. Neither is tested on the job's stored `error_message` through the workflow, which is the scope both requirements name. The workflow passes the message through, so the risk is low.
+11. `tests/test_fetch_media.py:138` (R8): "the core does not retry" is shown only by the code-mapping test (`refused_address` maps to non-retryable). The R8 redirect scenario is not run end to end with the core.
+12. `fetchers/yt-dlp/README.md:35` (R5, R8): the new row says "page, redirect or media host … or the scheme is not http(s)". A redirect to a non-http(s) scheme fails as `unsupported_url`, because the `NoSupportingHandlers` "unsupported url scheme" text matches `backend.py:143`, not `refused_address`. The README can be read as promising the latter.
+13. Phase tasks 3.1 and 3.2 are ticked. I could not check them without running anything; 3.2 needs a container run. Their results are not in the diff.
+
+### Files
+- /home/geo/develop/mx-transcription/fetchers/yt-dlp/src/mx_fetcher_yt_dlp/backend.py
+- /home/geo/develop/mx-transcription/fetchers/yt-dlp/src/mx_fetcher_yt_dlp/process.py
+- /home/geo/develop/mx-transcription/fetchers/yt-dlp/src/mx_fetcher_yt_dlp/server.py
+- /home/geo/develop/mx-transcription/fetchers/yt-dlp/tests/test_backend.py
+- /home/geo/develop/mx-transcription/fetchers/yt-dlp/tests/test_server.py
+- /home/geo/develop/mx-transcription/fetchers/yt-dlp/README.md
+- /home/geo/develop/mx-transcription/src/mx_transcription/workers/fetch_client.py
+- /home/geo/develop/mx-transcription/tests/test_fetch_media.py

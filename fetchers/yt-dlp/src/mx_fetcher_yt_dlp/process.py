@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import signal
 import sys
@@ -15,8 +16,25 @@ from typing import Any
 from mx_fetcher_yt_dlp.backend import FetchError, MediaHead, YtDlpBackend
 from mx_fetcher_yt_dlp.guard import install_guard
 
+logger = logging.getLogger("mx_fetcher_yt_dlp.process")  # not `__main__` under `-m`
+
+
+def _configure_logging() -> None:
+    """Send this package's records to stderr, which the server process passes on.
+
+    Stdout carries the media, so nothing may log there. Only `mx_fetcher_yt_dlp` gets the
+    handler: at DEBUG, urllib3 would log each media request's signed query (issue #7, D1).
+    """
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+    package = logging.getLogger("mx_fetcher_yt_dlp")
+    package.addHandler(handler)
+    package.setLevel(os.environ.get("LOG_LEVEL", "INFO"))  # parsed as server.main does
+    package.propagate = False
+
 
 def _run() -> None:
+    _configure_logging()
     request = json.load(sys.stdin)
     allow_private = request.pop("allow_private")
     install_guard(allow_private=allow_private)
@@ -24,11 +42,17 @@ def _run() -> None:
     try:
         head, chunks = backend.open(**request)
     except FetchError as exc:
-        print(json.dumps({"code": exc.code}), flush=True)
+        print(json.dumps({"code": exc.code, "detail": str(exc)}), flush=True)
         return
     print(json.dumps(asdict(head)), flush=True)
-    for chunk in chunks:
-        sys.stdout.buffer.write(chunk)
+    try:
+        for chunk in chunks:
+            sys.stdout.buffer.write(chunk)
+    except FetchError as exc:
+        # A traceback would print the chained yt-dlp text, which can hold a signed URL (R11).
+        # The parent sees any nonzero exit after the headers as a stream that stopped short.
+        logger.warning("fetch failed after streaming started: %s (%s)", exc.code, exc)
+        sys.exit(1)
 
 
 @asynccontextmanager
@@ -75,12 +99,16 @@ async def fetch_process(
             raise RuntimeError("fetch subprocess exited before sending headers")
         metadata = json.loads(line)
         if "code" in metadata:
-            raise FetchError(metadata["code"])
+            raise FetchError(metadata["code"], str(metadata.get("detail") or ""))
 
         async def chunks() -> AsyncIterator[bytes]:
             while chunk := await output.read(64 * 1024):
                 yield chunk
             if await process.wait() or expired:
+                if expired:  # killed before the subprocess's own deadline check could log it
+                    logger.warning(
+                        "fetch failed after streaming started: timeout (fetch deadline exceeded)"
+                    )
                 raise RuntimeError("fetch subprocess stopped before completing the stream")
 
         yield MediaHead(**metadata), chunks()
