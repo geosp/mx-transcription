@@ -25,6 +25,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 CHUNK_SIZE = 64 * 1024
+_DETAIL_MAX = 300  # the fetcher's detail goes into the job error; keep it bounded
 # fetcher code -> (job error code, retryable)
 _CODE_MAP: dict[str, tuple[str, bool]] = {
     "unsupported_url": ("media_unavailable", False),
@@ -109,14 +110,15 @@ class FetchClient:
             raise _retryable(f"fetcher unreachable ({type(exc).__name__})") from exc
 
     async def _failure(self, response: httpx.Response) -> FetchFailure:
-        code = ""
+        code = detail = ""
         with suppress(Exception):
-            code = str(json.loads(await response.aread()).get("code", ""))
+            body = json.loads(await response.aread())
+            code = str(body.get("code") or "")
+            detail = str(body.get("detail") or "")[:_DETAIL_MAX]
         if response.status_code >= 500 and code not in _CODE_MAP:
             return _retryable(f"fetcher returned {response.status_code}")
         job_code, retryable = _CODE_MAP.get(code, ("media_unavailable", False))
-        return FetchFailure(
-            job_code,
-            f"fetcher refused the URL ({code or response.status_code})",
-            retryable=retryable,
-        )
+        reason = code or str(response.status_code)
+        if code in _CODE_MAP and detail and detail != code:  # only a fetch failure's cause
+            reason = f"{reason}: {detail}"
+        return FetchFailure(job_code, f"fetcher refused the URL ({reason})", retryable=retryable)

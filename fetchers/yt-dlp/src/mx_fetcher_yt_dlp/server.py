@@ -5,7 +5,7 @@
 - `GET /health`: unauthenticated, for container health checks.
 - `POST /v1/fetch`: bearer `FETCH_API_KEY`; JSON `{url, max_bytes, max_duration_seconds}`;
   streams media with `x-filename`, `x-content-type`, `x-duration-seconds` headers, or a
-  JSON `{"code": ...}` error (see README).
+  JSON `{"code": ..., "detail": ...}` error (see README).
 
 The address guard is installed at startup so every socket this process opens is
 checked at connect time. Knows nothing about Temporal, PostgreSQL, job records, MCP
@@ -46,6 +46,10 @@ _ERROR_STATUS: dict[str, int] = {
     "timeout": status.HTTP_504_GATEWAY_TIMEOUT,
 }
 
+
+# Every `refused_address` response carries only this: the guard's own text names the
+# address, which must never leave the fetcher (issue #7, R5). The log keeps the original.
+REFUSED_DETAIL = "the URL leads to an address or scheme the fetcher refuses"
 
 FetchStream = AbstractAsyncContextManager[tuple[MediaHead, AsyncIterator[bytes]]]
 OpenFetch = Callable[[dict[str, Any]], FetchStream]
@@ -102,7 +106,9 @@ def _check_auth(api_key: str | None, request: Request) -> None:
 
 def _error(exc: FetchError) -> JSONResponse:
     code = exc.code if exc.code in _ERROR_STATUS else "unavailable"
-    return JSONResponse({"code": code, "detail": str(exc)}, status_code=_ERROR_STATUS[code])
+    logger.warning("fetch failed: %s (%s)", exc.code, exc)  # as raised, before mapping
+    detail = REFUSED_DETAIL if code == "refused_address" else str(exc)
+    return JSONResponse({"code": code, "detail": detail}, status_code=_ERROR_STATUS[code])
 
 
 def _bad_request(detail: str) -> JSONResponse:

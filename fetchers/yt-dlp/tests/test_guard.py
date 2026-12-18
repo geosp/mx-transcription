@@ -11,7 +11,6 @@ import pytest
 from mx_fetcher_yt_dlp.guard import (
     RefusedAddressError,
     check_host,
-    install_guard,
     is_refused,
 )
 
@@ -67,7 +66,7 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
 
-def test_guard_blocks_a_live_loopback_connection() -> None:
+def test_guard_blocks_a_live_loopback_connection(request: pytest.FixtureRequest) -> None:
     """With the guard installed, even a direct connect() to 127.0.0.1 is refused —
     this is the rebinding-proof enforcement point."""
     server = HTTPServer(("127.0.0.1", 0), _Handler)
@@ -77,20 +76,12 @@ def test_guard_blocks_a_live_loopback_connection() -> None:
         port = server.server_address[1]
         real = socket.create_connection(("127.0.0.1", port), timeout=2)
         real.close()  # unguarded path still works (proves the server is up)
-        original_connect = socket.socket.connect
-        # Install the guard the same way the server does, then remove it again.
-        import mx_fetcher_yt_dlp.guard as guard
-
-        guard._installed = False
-        install_guard()
-        try:
+        request.getfixturevalue("installed_guard")  # the server's install, undone after
+        for connect in (socket.socket.connect, socket.socket.connect_ex):
             sock = socket.socket()
             with pytest.raises(RefusedAddressError):
-                sock.connect(("127.0.0.1", port))
+                connect(sock, ("127.0.0.1", port))
             sock.close()
-        finally:
-            socket.socket.connect = original_connect  # type: ignore[method-assign]
-            guard._installed = False
     finally:
         server.shutdown()
         server.server_close()

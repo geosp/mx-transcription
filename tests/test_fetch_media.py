@@ -135,6 +135,7 @@ async def test_client_missing_headers_read_as_none(
         ("too_large", "media_too_large", False),
         ("too_long", "media_too_long", False),
         ("unavailable", "media_unavailable", False),
+        ("refused_address", "media_unavailable", False),  # never retried (R8)
         ("live_stream", "media_unavailable", False),
         ("timeout", "media_unavailable", True),
     ],
@@ -149,6 +150,64 @@ async def test_client_maps_fetcher_codes(
             pass
     await client.close()
     assert exc.value.job_code == job_code and exc.value.retryable is retryable
+
+
+async def test_client_keeps_the_fetcher_detail(
+    settings: Settings, fake_fetcher: FakeFetcher
+) -> None:
+    # Issue #7: the cause of a refusal must reach the job error, not just its code.
+    fake_fetcher.code = "unavailable"
+    fake_fetcher.detail = "HTTP 403 from rr3---sn-abc.googlevideo.com"
+    client = make_client(fake_fetcher, settings)
+    with pytest.raises(FetchFailure) as exc:
+        async with open_stream(client):
+            pass
+    await client.close()
+    assert str(exc.value) == (
+        "fetcher refused the URL (unavailable: HTTP 403 from rr3---sn-abc.googlevideo.com)"
+    )
+
+
+async def test_client_caps_the_fetcher_detail(
+    settings: Settings, fake_fetcher: FakeFetcher
+) -> None:
+    # R6: the fetcher's free text is bounded before it reaches the job.
+    fake_fetcher.code = "unavailable"
+    fake_fetcher.detail = "x" * 1000
+    client = make_client(fake_fetcher, settings)
+    with pytest.raises(FetchFailure) as exc:
+        async with open_stream(client):
+            pass
+    await client.close()
+    assert str(exc.value) == f"fetcher refused the URL (unavailable: {'x' * 300})"
+
+
+async def test_client_skips_a_detail_that_only_repeats_the_code(
+    settings: Settings, fake_fetcher: FakeFetcher
+) -> None:
+    # D5: an old fetcher sends the code as its detail; say it once.
+    fake_fetcher.code = "unavailable"
+    fake_fetcher.detail = "unavailable"
+    client = make_client(fake_fetcher, settings)
+    with pytest.raises(FetchFailure) as exc:
+        async with open_stream(client):
+            pass
+    await client.close()
+    assert str(exc.value) == "fetcher refused the URL (unavailable)"
+
+
+async def test_client_keeps_an_uncoded_reply_out_of_the_job(settings: Settings) -> None:
+    # R7 covers the fetcher's coded failures; its auth reply is not a client's business.
+    def unauthorized(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(401, json={"detail": "missing or invalid fetch API key"})
+
+    client = FetchClient(URL, KEY, transport=httpx.MockTransport(unauthorized))
+    with pytest.raises(FetchFailure) as exc:
+        async with open_stream(client):
+            pass
+    await client.close()
+    assert str(exc.value) == "fetcher refused the URL (401)"
 
 
 async def test_client_treats_a_transport_outage_as_retryable(
@@ -310,6 +369,7 @@ async def test_definitive_refusal_is_not_retryable(
     job_id = await make_url_job(services)
     error = await _expect_activity_error(services, settings, fake_fetcher, job_id)
     assert error.type == "media_unavailable" and error.non_retryable
+    assert "unavailable: nope" in str(error)  # the fetcher's detail reaches the job error
     assert len(fake_fetcher.calls) == 1
 
 

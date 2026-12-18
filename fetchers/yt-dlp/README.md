@@ -22,13 +22,17 @@ refuses sources available only as segmented HLS or DASH streams.
 | `x-content-type` | Media type of the returned container |
 | `x-duration-seconds` | Duration, omitted when the site does not report one |
 
-Failure: JSON `{"code": ...}` with one of the stable codes and its HTTP status:
+Failure: JSON `{"code": ..., "detail": ...}` with one of the stable codes and its HTTP
+status. `detail` is free text for people, such as `HTTP 403 from <host>`; it never holds a
+media URL. The fetcher logs every failure it returns this way at WARNING, with its full detail. A `refused_address`
+response always carries the fixed detail `the URL leads to an address or scheme the fetcher
+refuses` and never names the refused address, which appears only in the fetcher's log.
 
 | Code | HTTP | Meaning |
 | --- | --- | --- |
 | `unsupported_url` | 415 | Playlist, or a site/formats yt-dlp cannot serve |
 | `unavailable` | 404 | Removed, private, geo-blocked or login-required media |
-| `refused_address` | 403 | Any address involved is private/loopback/link-local/CGNAT/multicast/reserved, or the scheme is not http(s) |
+| `refused_address` | 403 | The URL leads to an address or scheme the fetcher refuses: any address involved (page, redirect or media host) is private/loopback/link-local/CGNAT/multicast/reserved, or the submitted URL's scheme is not http(s). A redirect to another scheme is `unsupported_url` |
 | `too_large` | 413 | Media exceeds `max_bytes` |
 | `too_long` | 413 | Reported duration exceeds `max_duration_seconds` |
 | `live_stream` | 415 | Live media, refused by design |
