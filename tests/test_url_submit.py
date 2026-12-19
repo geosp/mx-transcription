@@ -16,10 +16,18 @@ from typing import Any
 import httpx
 import pytest
 
+from mx_transcription.api import transcriptions as transcriptions_api
 from mx_transcription.api.app import create_app
 from mx_transcription.api.services import Services
 from mx_transcription.config import Settings
-from tests.conftest import AUTH, make_settings
+from tests.conftest import (
+    AUTH,
+    allow_any_gate,
+    drift_default_engine,
+    lose_start_ack,
+    make_settings,
+    stub_race_lookups,
+)
 from tests.fakes.fetcher import KEY, URL
 from tests.fakes.workflows import RecordingGateway
 
@@ -103,6 +111,24 @@ async def test_from_url_preserves_reservation_when_temporal_is_down(
     gateway.fail_start = False
     replay = await submit_url(api, headers=headers)
     assert replay.status_code == 200 and replay.headers["location"] == response.headers["location"]
+    assert len(gateway.started) == 1
+
+
+async def test_url_replay_under_definitive_rejection_keeps_job(
+    api: httpx.AsyncClient, gateway: RecordingGateway, services: Services
+) -> None:
+    headers = {"Idempotency-Key": "replay-rejected-url"}
+    first = await submit_url(api, headers=headers)
+    assert first.status_code == 202
+    job_id = first.json()["id"]
+    gateway.statuses.pop(f"transcription-{job_id}")
+    gateway.reject_start = True
+    replay = await submit_url(api, headers=headers)
+    assert replay.status_code == 503
+    assert replay.json()["code"] == "workflow_unavailable"
+    assert replay.headers["location"] == f"{BASE}/{job_id}"
+    row = await services.jobs.get(job_id)
+    assert row is not None and row.status == "queued"
     assert len(gateway.started) == 1
 
 
@@ -194,6 +220,44 @@ async def test_fingerprint_follows_the_normalized_url(api: httpx.AsyncClient) ->
     assert query.status_code == 409
 
 
+async def test_url_replay_after_default_engine_change(
+    api: httpx.AsyncClient, gateway: RecordingGateway, services: Services
+) -> None:
+    key = {"Idempotency-Key": "url-default-drift"}
+    first = await submit_url(api, headers=key)
+    assert first.status_code == 202
+    await drift_default_engine(services)
+    replay = await submit_url(api, headers=key)
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["idempotent-replayed"] == "true"
+    assert replay.json()["id"] == first.json()["id"]
+    conflict = await submit_url(api, fields={"engine": "other-engine"}, headers=key)
+    assert conflict.status_code == 409
+    assert conflict.json()["code"] == "idempotency_conflict"
+
+
+async def test_url_race_path_confirms_winner_after_default_engine_change(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = {"Idempotency-Key": "url-race-drift"}
+    first = await submit_url(api, headers=key)
+    assert first.status_code == 202
+    job_id = first.json()["id"]
+    gateway.statuses.pop(f"transcription-{job_id}")
+    gateway.started.clear()
+    await drift_default_engine(services)
+
+    monkeypatch.setattr(transcriptions_api, "gate_submission", allow_any_gate)
+    stub_race_lookups(services, monkeypatch)
+    loser = await submit_url(api, headers=key)
+    assert loser.status_code == 200, loser.text
+    assert loser.json()["id"] == job_id
+    assert [job.job_id for job in gateway.started] == [job_id]
+
+
 # -- Feature flag (R15, R11) ------------------------------------------------------------
 
 
@@ -230,13 +294,7 @@ async def test_url_submission_recovers_lost_start_acknowledgement(
     gateway: RecordingGateway,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    start = gateway.start_transcription
-
-    async def lose_reply(job):
-        await start(job)
-        raise TimeoutError("start acknowledgement lost")
-
-    monkeypatch.setattr(gateway, "start_transcription", lose_reply)
+    lose_start_ack(gateway, monkeypatch)
     headers = {"Idempotency-Key": "lost-start-ack"}
     first = await submit_url(api, headers=headers)
     replay = await submit_url(api, headers=headers)

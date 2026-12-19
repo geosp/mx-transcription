@@ -26,7 +26,7 @@ This guide is for developers of clients of mx-transcription: applications, autom
 | 422 | `unsupported_media` | Wrong extension, leading bytes or file name | Send a supported audio or video file |
 | 422 | `unsupported_capability` | Language, option or feature the engine cannot do | Check `GET /api/v1/engines/{name}` |
 | 503 | `engine_unavailable` | The engine is not answering its health check | Retry later; nothing was stored |
-| 503 | `workflow_unavailable` | Temporal unreachable | Retry later; nothing was stored |
+| 503 | `workflow_unavailable` | Temporal unreachable, or workflow start rejected or unconfirmed | Retry later; a 503 with `Location` keeps the job — retry with the same key, or poll `Location` if no key was sent; a 503 without `Location` stored nothing on submission |
 
 ## Submitting media
 
@@ -49,7 +49,9 @@ curl -s -H "Authorization: Bearer $API_KEY" \
   http://127.0.0.1:8020/api/v1/transcriptions
 ```
 
-The reply is `202` with the job and a `Location` header. With an `Idempotency-Key`, sending the same request again (same file, same fields) returns the original job with `200` and `Idempotent-Replayed: true`. This makes a submission safe to retry after a lost reply or a timeout. The same key with a different request is `409 idempotency_conflict`. Keys are kept for the life of the job.
+The reply is `202` with the job and a `Location` header. With an `Idempotency-Key`, sending the same request again (same file, same fields) returns the original job with `200` and `Idempotent-Replayed: true`. This makes a submission safe to retry after a lost reply or a timeout. The replay is decided before the engine gate, using the stored job's engine, so it still returns the original job while the engine is unavailable or the default engine has changed. The same key with a different request is `409 idempotency_conflict`. Keys are kept for the life of the job.
+
+If workflow startup cannot be confirmed, the response is `503 workflow_unavailable` with a `Location` header; the job row and source file are kept. Retry with the same key to confirm or resume starting that job. If that kept job is later marked `failed` with `error.code = "workflow_lost"` because its workflow never started, the key stays pinned to the failed job; submit again with a new key. A definitive Temporal rejection of a new upload removes the row and files and returns `503 workflow_unavailable` without `Location`.
 
 ### Submitting a URL
 
@@ -67,7 +69,7 @@ The URL must be http(s), at most 2048 characters, carry no credentials, and not 
 
 The fetcher selects a direct HTTP(S) media representation. Playlists, live streams, and sources available only as segmented streams fail with `media_unavailable`. The worker retries temporary origin failures within its three-attempt limit.
 
-The same idempotency key, normalized URL, and options replay the original job. Normalization lowercases the scheme and host, keeps the query, and drops the fragment. Reusing the key for a different request returns `409 idempotency_conflict`. If workflow startup cannot be confirmed, the response is `503 workflow_unavailable` with a `Location` header. Retry with the same key to confirm or resume starting that job.
+The same idempotency key, normalized URL, and options replay the original job. Normalization lowercases the scheme and host, keeps the query, and drops the fragment. Reusing the key for a different request returns `409 idempotency_conflict`. If workflow startup cannot be confirmed, the response is `503 workflow_unavailable` with a `Location` header. Retry with the same key to confirm or resume starting that job. If the job is later marked `failed` with `error.code = "workflow_lost"` because its workflow never started, that key stays pinned to the failed job; submit again with a new key.
 
 ## Following a job
 

@@ -337,7 +337,7 @@
           "transcriptions"
         ],
         "summary": "Submit audio or video for transcription",
-        "description": "Multipart upload. Send form fields before the `file` part. Returns 202 with the new job. With an `Idempotency-Key` header, repeating the same request returns the original job with 200 and `Idempotent-Replayed: true`.",
+        "description": "Multipart upload. Send form fields before the `file` part. Returns 202 with the new job and a `Location` header. With an `Idempotency-Key` header, repeating the same request returns the original job with 200 and `Idempotent-Replayed: true`; the replay is decided before the engine gate using the stored job's engine. If workflow startup cannot be confirmed, the job and source are kept and the response is 503 `workflow_unavailable` with a `Location` header; retry with the same key. A definitive Temporal rejection of a new submission removes the job and files and answers 503 without `Location`.",
         "operationId": "submit_transcription_api_v1_transcriptions_post",
         "parameters": [
           {
