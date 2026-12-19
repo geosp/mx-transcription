@@ -27,9 +27,11 @@ from temporalio.exceptions import CancelledError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import UnsandboxedWorkflowRunner
 
+from mx_transcription.api import transcriptions as transcriptions_api
 from mx_transcription.api.app import create_app
 from mx_transcription.api.services import Services, TemporalGateway
 from mx_transcription.config import Settings
+from mx_transcription.storage.keys import normalized_audio_key
 from mx_transcription.workers import workflows
 from mx_transcription.workers.cpu_activities import FETCHER_HEADROOM_BYTES
 from mx_transcription.workers.cpu_main import build_cpu_worker
@@ -125,6 +127,65 @@ async def follow(
 @pytest.fixture
 def mp3(tmp_path: Path) -> bytes:
     return sine(tmp_path / "lecture.mp3", seconds=3.0).read_bytes()
+
+
+async def queue_without_start(
+    api: httpx.AsyncClient,
+    services: Services,
+    settings: Settings,
+    content: bytes,
+    *,
+    from_url: bool,
+) -> tuple[str, Any]:
+    original = services.workflows.start_transcription
+
+    async def no_start(job: Any) -> None:
+        return None
+
+    services.workflows.start_transcription = no_start  # type: ignore[method-assign]
+    try:
+        response = (
+            await api.post(f"{BASE}/from-url", json={"url": MEDIA_URL}, headers=AUTH)
+            if from_url
+            else await api.post(
+                BASE,
+                files={"file": ("lecture.mp3", content, "audio/mpeg")},
+                headers=AUTH,
+            )
+        )
+    finally:
+        services.workflows.start_transcription = original  # type: ignore[method-assign]
+    assert response.status_code == 202, response.text
+    job_id = str(response.json()["id"])
+    row = await services.jobs.get(job_id)
+    assert row is not None
+    return job_id, transcriptions_api._workflow_input(row, settings)
+
+
+async def start_stale_workflow(
+    services: Services, env: WorkflowEnvironment, workflow_input: Any
+) -> str:
+    await services.workflows.start_transcription(workflow_input)
+    handle = env.client.get_workflow_handle(f"transcription-{workflow_input.job_id}")
+    return await asyncio.wait_for(handle.result(), 30)
+
+
+def assert_no_media_work(
+    services: Services,
+    job_id: str,
+    fake_engine: FakeEngine,
+    fake_fetcher: FakeFetcher,
+) -> None:
+    assert fake_engine.calls == []
+    assert fake_fetcher.calls == []
+    assert services.store.local_file(normalized_audio_key(job_id)) is None
+
+
+async def assert_no_downstream_artifacts(services: Services, job_id: str) -> None:
+    assert await services.artifacts.for_job(job_id, kind="audio") == []
+    assert await services.artifacts.for_job(job_id, kind="transcript") == []
+    assert await services.artifacts.for_job(job_id, kind="engine_result") == []
+    assert (await services.segments.page(job_id))[0] == 0
 
 
 async def test_complete_transcription(
@@ -462,3 +523,103 @@ async def test_cancel_during_source_commit(
     assert job["source"]["sha256"] is None
     assert await services.artifacts.for_job(job_id, kind="source") == []
     assert services.store.source_attempt_objects(job_id) == {}
+
+
+@pytest.mark.parametrize("from_url", [False, True], ids=["upload", "url"])
+async def test_cancellation_between_read_and_workflow_start_stops_before_media(
+    settings: Settings,
+    services: Services,
+    fake_engine: FakeEngine,
+    fake_fetcher: FakeFetcher,
+    mp3: bytes,
+    from_url: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cancelled = asyncio.Event()
+
+    async with stack(settings, services, fake_engine, fetcher=fake_fetcher) as (api, env):
+        original_start = services.workflows.start_transcription
+
+        async def cancel_then_start(job: Any) -> None:
+            if not cancelled.is_set():
+                cancelled.set()
+                assert await services.jobs.request_cancel(job.job_id)
+            await original_start(job)
+
+        monkeypatch.setattr(services.workflows, "start_transcription", cancel_then_start)
+        job_id = await submit_url(api) if from_url else await submit(api, mp3)
+        handle = env.client.get_workflow_handle(f"transcription-{job_id}")
+        assert await asyncio.wait_for(handle.result(), 30) == "stopped"
+        assert cancelled.is_set()
+        row = await services.jobs.get(job_id)
+        assert row is not None and row.status == "cancelled"
+        assert row.cancel_requested is True
+        assert_no_media_work(services, job_id, fake_engine, fake_fetcher)
+        await assert_no_downstream_artifacts(services, job_id)
+
+
+@pytest.mark.parametrize("from_url", [False, True], ids=["upload", "url"])
+async def test_late_workflow_start_against_cancelled_or_deleted_job_stops_before_media(
+    settings: Settings,
+    services: Services,
+    fake_engine: FakeEngine,
+    fake_fetcher: FakeFetcher,
+    mp3: bytes,
+    from_url: bool,
+) -> None:
+    async with stack(settings, services, fake_engine, fetcher=fake_fetcher) as (api, env):
+        job_id, workflow_input = await queue_without_start(
+            api, services, settings, mp3, from_url=from_url
+        )
+        cancel = await api.post(f"{BASE}/{job_id}/cancel", headers=AUTH)
+        assert cancel.status_code == 202 and cancel.json()["status"] == "cancelled"
+        assert await start_stale_workflow(services, env, workflow_input) == "stopped"
+        row = await services.jobs.get(job_id)
+        assert row is not None and row.status == "cancelled"
+        assert_no_media_work(services, job_id, fake_engine, fake_fetcher)
+        await assert_no_downstream_artifacts(services, job_id)
+
+        deleted_id, deleted_input = await queue_without_start(
+            api, services, settings, mp3, from_url=from_url
+        )
+        assert (await api.post(f"{BASE}/{deleted_id}/cancel", headers=AUTH)).status_code == 202
+        assert (await api.delete(f"{BASE}/{deleted_id}", headers=AUTH)).status_code == 204
+        assert await start_stale_workflow(services, env, deleted_input) == "stopped"
+        assert await services.jobs.get(deleted_id) is None
+        assert_no_media_work(services, deleted_id, fake_engine, fake_fetcher)
+        await assert_no_downstream_artifacts(services, deleted_id)
+
+
+@pytest.mark.parametrize("from_url", [False, True], ids=["upload", "url"])
+async def test_refused_later_running_mark_stops_before_remaining_work(
+    settings: Settings,
+    services: Services,
+    fake_engine: FakeEngine,
+    fake_fetcher: FakeFetcher,
+    mp3: bytes,
+    from_url: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage = "preparing" if from_url else "transcribing"
+    refused = False
+
+    async with stack(settings, services, fake_engine, fetcher=fake_fetcher) as (api, env):
+        original_mark = services.jobs.mark
+
+        async def refuse_later(job_id: str, status: str, **kwargs: Any) -> bool:
+            nonlocal refused
+            if not refused and status == "running" and kwargs.get("stage") == stage:
+                refused = True
+                return False
+            return await original_mark(job_id, status, **kwargs)
+
+        monkeypatch.setattr(services.jobs, "mark", refuse_later)
+        job_id = await submit_url(api) if from_url else await submit(api, mp3)
+        handle = env.client.get_workflow_handle(f"transcription-{job_id}")
+        assert await asyncio.wait_for(handle.result(), 30) == "stopped"
+        row = await services.jobs.get(job_id)
+        assert row is not None and row.status == "cancelled"
+        assert refused
+        assert fake_engine.calls == []
+        assert await services.artifacts.for_job(job_id, kind="transcript") == []
+        assert (await services.segments.page(job_id))[0] == 0

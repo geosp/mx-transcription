@@ -337,7 +337,7 @@
           "transcriptions"
         ],
         "summary": "Submit audio or video for transcription",
-        "description": "Multipart upload. Send form fields before the `file` part. Returns 202 with the new job. With an `Idempotency-Key` header, repeating the same request returns the original job with 200 and `Idempotent-Replayed: true`.",
+        "description": "Multipart upload. Send form fields before the `file` part. Returns 202 with the new job and a `Location` header. With an `Idempotency-Key` header, repeating the same request returns the original job with 200 and `Idempotent-Replayed: true`; the replay is decided before the engine gate using the stored job's engine. If workflow startup is confirmed rejected or cannot be confirmed, the job and source are kept and the response is 503 `workflow_unavailable` with a `Location` header; retry with the same key. A definitive rejection whose probe finds the workflow returns 202.",
         "operationId": "submit_transcription_api_v1_transcriptions_post",
         "parameters": [
           {
@@ -573,7 +573,7 @@
           "transcriptions"
         ],
         "summary": "Submit a media URL for transcription",
-        "description": "JSON body with a media link; the backend downloads it through its isolated fetcher service before preparing. Bad URLs (scheme, credentials, length, literal private IP) are 422 and create no job. The same `Idempotency-Key` and URL return the original job with 200 and `Idempotent-Replayed: true`; the key with a different URL is 409. Without a configured fetcher this is 409 `ingestion_disabled`.",
+        "description": "JSON body with a media link; the backend downloads it through its isolated fetcher service before preparing. Bad URLs (scheme, credentials, length, literal private IP) are 422 and create no job. The same `Idempotency-Key` and URL return the original job with 200 and `Idempotent-Replayed: true`; the key with a different URL is 409. A confirmed rejection or unresolved workflow start keeps the job and answers 503 `workflow_unavailable` with `Location`; a rejection whose probe finds the workflow returns 202. Without a configured fetcher this is 409 `ingestion_disabled`.",
         "operationId": "submit_transcription_from_url_api_v1_transcriptions_from_url_post",
         "parameters": [
           {

@@ -49,6 +49,44 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
     return Settings(**values)
 
 
+def lose_start_ack(gateway: RecordingGateway, monkeypatch: pytest.MonkeyPatch) -> None:
+    start = gateway.start_transcription
+
+    async def lose_reply(job: Any) -> None:
+        await start(job)
+        raise TimeoutError("start acknowledgement lost")
+
+    monkeypatch.setattr(gateway, "start_transcription", lose_reply)
+
+
+def stub_race_lookups(services: Services, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Miss every pre-insert key lookup so the next submission reaches the insert-race path."""
+    real_get = services.jobs.get_by_idempotency_key
+    real_create = services.jobs.create
+    insert_attempted = False
+
+    async def create(values: dict[str, Any]) -> Any:
+        nonlocal insert_attempted
+        insert_attempted = True
+        return await real_create(values)
+
+    async def get(key: str) -> Any:
+        if not insert_attempted:
+            return None
+        return await real_get(key)
+
+    monkeypatch.setattr(services.jobs, "create", create)
+    monkeypatch.setattr(services.jobs, "get_by_idempotency_key", get)
+
+
+async def drift_default_engine(services: Services) -> None:
+    await services.engine_config.update(lambda current: (current.enabled_engines, "gone-engine"))
+
+
+async def allow_any_gate(*args: Any, **kwargs: Any) -> None:
+    return None
+
+
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return make_settings(tmp_path)

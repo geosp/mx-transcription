@@ -149,6 +149,12 @@ class CpuActivities:
             raise _fail(f"job {job_id} no longer exists", "internal_error")
         return job
 
+    async def _active_job(self, job_id: str) -> JobRecord:
+        job = await self._job(job_id)
+        if job.is_terminal:
+            raise _fail(f"job {job_id} is no longer active", "internal_error")
+        return job
+
     @activity.defn(name=FETCH_MEDIA_ACTIVITY)
     async def fetch_media(self, req: FetchMediaInput) -> None:
         if self.fetcher is None:
@@ -157,7 +163,7 @@ class CpuActivities:
             await self._fetch(req)
 
     async def _fetch(self, req: FetchMediaInput) -> None:
-        job = await self._job(req.job_id)
+        job = await self._active_job(req.job_id)
         attempt = activity.info().attempt
         loop = asyncio.get_running_loop()
         writer = BoundedFileWriter(
@@ -317,12 +323,16 @@ class CpuActivities:
         if mark.status in {"cancelled", "failed", "complete"}:
             await self.reclaim_terminal_sources(mark.job_id)
         if not updated:
-            logger.info("job %s is gone or finished; not marking %s", mark.job_id, mark.status)
+            logger.info(
+                "job %s refused status %s (gone, finished, or cancellation requested)",
+                mark.job_id,
+                mark.status,
+            )
         return updated
 
     @activity.defn(name=PREPARE_MEDIA_ACTIVITY)
     async def prepare_media(self, req: PrepareMediaInput) -> PreparedMedia:
-        job = await self._job(req.job_id)
+        job = await self._active_job(req.job_id)
         async with HeartbeatPacemaker(self.heartbeat_interval_sec):
             try:
                 return await self._prepare(job)
@@ -392,7 +402,7 @@ class CpuActivities:
 
     @activity.defn(name=FINALIZE_TRANSCRIPT_ACTIVITY)
     async def finalize_transcript(self, req: FinalizeTranscriptInput) -> FinalizeTranscriptResult:
-        job = await self._job(req.job_id)
+        job = await self._active_job(req.job_id)
         async with HeartbeatPacemaker(self.heartbeat_interval_sec):
             try:
                 result = EngineResult.model_validate_json(
