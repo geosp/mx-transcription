@@ -13,10 +13,10 @@ Lifecycle of `POST`:
    fingerprint uses the stored job's engine when the request omits one, and a
    still-`queued` replay confirms the workflow, starting it when missing.
 4. The source is stored, the job row inserted (`queued`) and `TranscriptionWorkflow`
-   started from the stored row. For a new submission, a definitive Temporal rejection
-   removes the row and files (503); an unconfirmed start keeps them and answers 503 with
-   `Location`, retryable with the same key. Replays keep the job and map either failure
-   outcome to 503 with `Location`.
+   started from the stored row. A confirmed rejection (definitive rejection plus a probe
+   confirming no workflow) or an unresolved start keeps the row and files and answers 503
+   with `Location`, retryable with the same key; a rejection whose probe finds the workflow
+   returns 202; replays never delete.
 
 `POST /from-url` is the same contract with a JSON body carrying a media link instead
 of a file: the URL is validated here (scheme, length, credentials, literal private IP),
@@ -415,8 +415,7 @@ def _check_replay_fingerprint(job: JobRecord, fingerprint: str) -> None:
         )
 
 
-def _replay(job: JobRecord, fingerprint: str, response: Response) -> TranscriptionJobOut:
-    _check_replay_fingerprint(job, fingerprint)
+def _replay(job: JobRecord, response: Response) -> TranscriptionJobOut:
     response.status_code = status.HTTP_200_OK
     response.headers["Idempotent-Replayed"] = "true"
     response.headers["Location"] = f"{PREFIX}/{job.id}"
@@ -483,10 +482,9 @@ FIELD_DOCS: dict[str, dict[str, Any]] = {
         "job and a `Location` header. With an `Idempotency-Key` header, repeating the same "
         "request returns the original job with 200 and `Idempotent-Replayed: true`; the replay "
         "is decided before the engine gate using the stored job's engine. If workflow startup "
-        "cannot be confirmed, the job and source are kept and the response is 503 "
-        "`workflow_unavailable` with a `Location` header; retry with the same key. A "
-        "definitive Temporal rejection of a new submission removes the job and files and "
-        "answers 503 without `Location`."
+        "is confirmed rejected or cannot be confirmed, the job and source are kept and the "
+        "response is 503 `workflow_unavailable` with a `Location` header; retry with the same "
+        "key. A definitive rejection whose probe finds the workflow returns 202."
     ),
     openapi_extra=multipart_openapi(FIELD_DOCS),
     responses={
@@ -561,7 +559,7 @@ async def submit_transcription(
             existing = await _ensure_started_with_location(
                 existing, services, settings, replay=True
             )
-            return _replay(existing, fingerprint, response)
+            return _replay(existing, response)
         engine: str = accepted["engine"]
         fingerprint = request_fingerprint(upload.sha256, engine, parsed)
         job_id = uuid.uuid4().hex
@@ -603,7 +601,7 @@ async def submit_transcription(
         existing = await _ensure_started_with_location(
             existing, services, settings, replay=True
         )
-        return _replay(existing, race_fingerprint, response)
+        return _replay(existing, response)
     except BaseException:
         await services.store.delete_prefix(job_prefix(job_id))
         raise
@@ -617,16 +615,7 @@ async def submit_transcription(
         size_bytes=stored.size,
         sha256=stored.sha256,
     )
-    try:
-        job = await _ensure_workflow_started(job, services, settings, replay=False)
-    except _StartRejected as exc:
-        await services.jobs.delete(job.id)
-        await services.store.delete_prefix(job_prefix(job.id))
-        raise ApiError(
-            ErrorCode.WORKFLOW_UNAVAILABLE, "could not start the transcription workflow"
-        ) from exc
-    except _StartUnconfirmed as exc:
-        raise _start_unconfirmed_error(job.id) from exc
+    job = await _ensure_started_with_location(job, services, settings, replay=False)
     logger.info("accepted job %s on engine %s (%d bytes)", job.id, engine, stored.size)
     response.headers["Location"] = f"{PREFIX}/{job.id}"
     return job_out(job)
@@ -653,11 +642,9 @@ def _workflow_input(job: JobRecord, settings: Settings) -> TranscriptionInput:
     )
 
 
-def _start_unconfirmed_error(job_id: str) -> ApiError:
+def _start_failure_error(job_id: str, detail: str) -> ApiError:
     return ApiError(
-        ErrorCode.WORKFLOW_UNAVAILABLE,
-        "workflow start unconfirmed; retry with the same Idempotency-Key",
-        headers={"Location": f"{PREFIX}/{job_id}"},
+        ErrorCode.WORKFLOW_UNAVAILABLE, detail, headers={"Location": f"{PREFIX}/{job_id}"}
     )
 
 
@@ -666,17 +653,23 @@ async def _ensure_workflow_started(
 ) -> JobRecord:
     """Start a queued job's workflow if needed, returning the current job row.
 
-    The row is re-read before checking status and again immediately before starting,
-    so a concurrent cancel, reconcile, delete or completed probe cannot start work
-    for a terminal or vanished job.
+    The row is re-read before checking status, and again after a replay probe before
+    starting; a running-state write in the worker also refuses a queued job whose
+    cancellation was requested and any terminal or deleted row, closing the remaining
+    read-to-start gap.
     """
     job = await _get_job(services, job.id)
     if job.status != "queued":
+        return job
+    if job.cancel_requested:
         return job
     if replay:
         try:
             status = await services.workflows.workflow_status(job.workflow_id)
         except Exception as exc:
+            latest = await _refresh_start_outcome(services, job)
+            if latest is not None:
+                return latest
             logger.warning(
                 "workflow start unconfirmed for job %s: replay probe failed before start: %s",
                 job.id,
@@ -687,23 +680,38 @@ async def _ensure_workflow_started(
         if status is not None:
             return await _get_job(services, job.id)
         job = await _get_job(services, job.id)
-        if job.status != "queued":
+        if job.status != "queued" or job.cancel_requested:
             return job
     try:
         await services.workflows.start_transcription(_workflow_input(job, settings))
     except WorkflowStartRejected as exc:
-        current = await _probe_failed_start(services, job, exc, rejected=True)
+        current, probe_failed = await _probe_failed_start(services, job, exc, rejected=True)
         if current is not None:
             return current
+        latest = await _refresh_start_outcome(services, job)
+        if latest is not None:
+            return latest
+        if probe_failed:
+            logger.warning(
+                "workflow start unconfirmed for job %s: definitive rejection %s but status "
+                "probe failed",
+                job.id,
+                exc,
+                exc_info=exc,
+            )
+            raise _StartUnconfirmed() from exc
         logger.warning(
             "workflow start definitively rejected for job %s: %s", job.id, exc,
             exc_info=exc,
         )
-        raise _StartRejected() from None
+        raise _StartRejected() from exc
     except Exception as exc:
-        current = await _probe_failed_start(services, job, exc, rejected=False)
+        current, _ = await _probe_failed_start(services, job, exc, rejected=False)
         if current is not None:
             return current
+        latest = await _refresh_start_outcome(services, job)
+        if latest is not None:
+            return latest
         logger.warning(
             "workflow start unconfirmed for job %s: %s", job.id, exc, exc_info=exc
         )
@@ -711,16 +719,29 @@ async def _ensure_workflow_started(
     return await _get_job(services, job.id)
 
 
+async def _refresh_start_outcome(services: Services, job: JobRecord) -> JobRecord | None:
+    latest = await _get_job(services, job.id)
+    if latest.status != "queued" or latest.cancel_requested:
+        return latest
+    return None
+
+
 async def _probe_failed_start(
     services: Services, job: JobRecord, exc: Exception, *, rejected: bool
-) -> JobRecord | None:
+) -> tuple[JobRecord | None, bool]:
+    """Probe after a failed start.
+
+    Returns `(current_row, probe_failed)`: `current_row` is set when Temporal confirms a
+    workflow exists; otherwise `probe_failed` distinguishes an unavailable probe (never
+    evidence of absence) from a confirmed absence.
+    """
     try:
         status = await services.workflows.workflow_status(job.workflow_id)
     except Exception as probe_exc:
         logger.warning(
             "workflow status probe failed for job %s: %s", job.id, probe_exc, exc_info=probe_exc
         )
-        return None
+        return None, True
     if status is not None:
         logger.warning(
             "workflow start %s for job %s but workflow exists: %s",
@@ -729,8 +750,8 @@ async def _probe_failed_start(
             exc,
             exc_info=exc,
         )
-        return await _get_job(services, job.id)
-    return None
+        return await _get_job(services, job.id), False
+    return None, False
 
 
 async def _ensure_started_with_location(
@@ -738,15 +759,12 @@ async def _ensure_started_with_location(
 ) -> JobRecord:
     try:
         return await _ensure_workflow_started(job, services, settings, replay=replay)
-    except (_StartRejected, _StartUnconfirmed) as exc:
-        raise _start_unconfirmed_error(job.id) from exc
-
-
-async def _ensure_url_started(
-    job: JobRecord, services: Services, settings: Settings, *, replay: bool
-) -> JobRecord:
-    """Map start outcomes to the URL path's 503 + Location contract."""
-    return await _ensure_started_with_location(job, services, settings, replay=replay)
+    except _StartRejected as exc:
+        raise _start_failure_error(job.id, "could not start the transcription workflow") from exc
+    except _StartUnconfirmed as exc:
+        raise _start_failure_error(
+            job.id, "workflow start unconfirmed; retry with the same Idempotency-Key"
+        ) from exc
 
 
 @router.post(
@@ -760,7 +778,10 @@ async def _ensure_url_started(
         "fetcher service before preparing. Bad URLs (scheme, credentials, length, literal "
         "private IP) are 422 and create no job. The same `Idempotency-Key` and URL return "
         "the original job with 200 and `Idempotent-Replayed: true`; the key with a "
-        "different URL is 409. Without a configured fetcher this is 409 `ingestion_disabled`."
+        "different URL is 409. A confirmed rejection or unresolved workflow start keeps the job "
+        "and answers 503 `workflow_unavailable` with `Location`; a rejection whose probe finds "
+        "the workflow returns 202. Without a configured fetcher "
+        "this is 409 `ingestion_disabled`."
     ),
     responses={
         200: {"description": "Idempotent replay of an earlier identical request"},
@@ -812,8 +833,10 @@ async def submit_transcription_from_url(
         if existing is not None:
             fingerprint = url_fingerprint(normalized, parsed.engine or existing.engine, parsed)
             _check_replay_fingerprint(existing, fingerprint)
-            existing = await _ensure_url_started(existing, services, settings, replay=True)
-            return _replay(existing, fingerprint, response)
+            existing = await _ensure_started_with_location(
+                existing, services, settings, replay=True
+            )
+            return _replay(existing, response)
     engine = await resolve_engine(services, parsed.engine)
     fingerprint = url_fingerprint(normalized, engine, parsed)
 
@@ -851,10 +874,10 @@ async def submit_transcription_from_url(
             raise
         race_fingerprint = url_fingerprint(normalized, parsed.engine or existing.engine, parsed)
         _check_replay_fingerprint(existing, race_fingerprint)
-        existing = await _ensure_url_started(existing, services, settings, replay=True)
-        return _replay(existing, race_fingerprint, response)
+        existing = await _ensure_started_with_location(existing, services, settings, replay=True)
+        return _replay(existing, response)
 
-    job = await _ensure_url_started(job, services, settings, replay=False)
+    job = await _ensure_started_with_location(job, services, settings, replay=False)
     logger.info("accepted URL job %s on engine %s", job.id, engine)
     response.headers["Location"] = f"{PREFIX}/{job.id}"
     return job_out(job)

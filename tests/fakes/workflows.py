@@ -11,6 +11,7 @@ from mx_transcription.workers.types import TranscriptionInput, transcription_wor
 @dataclass
 class RecordingGateway:
     started: list[TranscriptionInput] = field(default_factory=list)
+    start_attempts: list[TranscriptionInput] = field(default_factory=list)
     cancelled: list[str] = field(default_factory=list)
     statuses: dict[str, str | None] = field(default_factory=dict)
     fail_start: bool = False
@@ -18,6 +19,7 @@ class RecordingGateway:
     unreachable: bool = False
 
     async def start_transcription(self, job: TranscriptionInput) -> None:
+        self.start_attempts.append(job)
         if self.fail_start:
             raise RuntimeError("temporal is down")
         if self.reject_start:

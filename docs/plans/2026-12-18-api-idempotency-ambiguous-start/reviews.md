@@ -125,3 +125,65 @@ Remediation: both Majors and the fixable Nits were fixed after this round; tests
 | J16 | Nit | failure | Pre-existing ordering/fault nits: `artifacts.put` failure before start, `store.put_file` before create, ambiguous create rollback, `CancelledError` safe-keep, race winner rollback, race loser prefix delete. | accepted: pre-existing orderings/safe keep; same operational class as contested I4 and outside issue #10's P1 scope. |
 | J17 | Nit | failure | Any non-`None` workflow status counts as landed, including closed/failed workflows for a still-queued job. | accepted per plan Risks bullet 2 (`reconcile_job` is the pull-only safety net within Temporal retention). |
 | J18 | Nit | failure | URL replay checks `url_ingestion_ready` before key lookup, so a later fetcher disable turns a replay into 409. | accepted: pre-existing URL behavior outside R1's upload scope (R1 targets upload replay); no change requested. |
+
+## 2026-12-19 · independent implementation review · phase 01 · F1/F2 · changes-requested
+
+Reviewed commit `aade524a01edc7dbeb879b676428162ae400b824`. Independent review found two remaining findings against the existing plan; both were revalidated against the current code before remediation.
+
+| ID | Sev | Finding | Resolution |
+| --- | --- | --- | --- |
+| F1 | High | The upload handler deleted the job row and source media after a definitive start rejection, though a concurrent keyed replay could start the same workflow; `_probe_failed_start` also conflated a failed status probe with confirmed absence. `test_definitive_rejection_with_failed_probe_rolls_back_new_upload` encoded the unsafe expectation. | fixed: R4/D4/D5/D7 updated; no failed start deletes state; failed probe is unresolved (`_StartUnconfirmed`), confirmed rejection is `_StartRejected` + probe-confirmed absence; both map to 503 + `Location`. Tests: `test_definitive_rejection_keeps_new_upload`, `test_definitive_rejection_with_failed_probe_keeps_new_upload`, `test_concurrent_new_upload_and_keyed_replay_keep_job_and_single_workflow`, `test_replay_start_after_other_attempt_observes_absence_keeps_job`, `test_url_definitive_rejection_keeps_new_job`, `test_url_concurrent_submission_and_replay_keep_job_and_single_workflow`. |
+| F2 | Medium | Cancellation could mark a queued job cancelled after the helper's final read but before the workflow start; the workflow ignored the boolean result of the initial running-state mark and could continue media processing. `cancel_requested` was not consulted at startup. | fixed: R7/D8 updated; `mark(..., "running")` refuses a queued `cancel_requested` startup and terminal/deleted rows; `_mark_running` stops the workflow before the next activity on refusal; CPU media activities refuse terminal/missing jobs. Tests: repository/PostgreSQL guard test, `test_media_activities_refuse_terminal_jobs`, `test_cancellation_between_read_and_workflow_start_stops_before_media`, `test_late_workflow_start_against_cancelled_or_deleted_job_stops_before_media`, `test_refused_later_running_mark_stops_before_remaining_work` (upload and URL). |
+
+## 2026-12-19 · impl-review · phase 01 · round 3 · changes-requested
+Diff base: `4f64b4f5aef360dce586dd1a9c08650941ec5f91` (working tree, uncommitted changes included).
+Reviewers: contract ✅ · failure and retry ✅ · scope and composition ✅ (fresh review lenses).
+Lenses run: all three (review profile `none`, risk `rigorous` → `full`).
+
+| ID | Sev | Lens | Finding | Resolution |
+| --- | --- | --- | --- | --- |
+| R3-1 | Major | contract | `RecordingGateway.start_transcription` raised duplicate before recording an attempt, so tests could not detect a replay issuing a duplicate start RPC; removing the replay pre-probe branch stayed green. | fixed: `start_attempts` recorded before checks; assertions in `test_idempotency`, replay/drift/lost-ack/race tests; duplicate guard test `test_recording_gateway_rejects_duplicate_workflow`. |
+| R3-2 | Nit | contract | New repository predicate only tested on SQLite. | fixed: `run_running_mark_rejects_cancelled_and_missing_jobs` mirrored in `tests/test_postgres.py`. |
+| R3-3 | Nit | contract | `_ensure_url_started` duplicated `_ensure_started_with_location`. | fixed: wrapper removed; upload and URL share the one helper. |
+| R3-4 | Nit | contract | CPU `_active_job` duplicates STT terminal check. | accepted: different activity/error boundaries; both rules independently enforce terminal/missing refusal. |
+| R3-5 | Nit | contract, scope | URL variants of rejection-with-workflow-present, replay probe failure, competing starts, and observed-absence replay lacked direct tests. | fixed: URL rejection-present, unreachable replay, concurrent start, absence-then-replay tests added. |
+| R3-6 | Nit | contract | Helper docstring claimed a second re-read before every start. | fixed: wording now says re-read before status and after replay probe. |
+| R3-7 | Nit | contract, failure, scope | Docs claimed cancel 503 left the job unchanged. | fixed: docs now note `cancel_requested` may already be set. |
+| R3-8 | Nit | contract | `_replay` re-checked the fingerprint after callers pre-checked. | fixed: fingerprint check remains at each caller before confirmation; `_replay` only builds the response. |
+| R3-9 | Nit | contract | Phase task wording about changed tests was stale. | fixed: task 4.2 updated. |
+| R3-10 | Nit | scope | Refusing all running marks on `cancel_requested` could clean up a committed URL source when the preparing mark was refused after fetch. | fixed: guard only refuses queued-to-running startup; later running marks keep prior behavior; repository test asserts running mark after cancel request is allowed. |
+| R3-11 | Nit | scope | CPU activity terminal refusal was tested only for cancelled jobs. | fixed: parametrized over cancelled/failed/complete/deleted for all three media activities with exact refusal messages. |
+| R3-12 | Nit | scope | `workflow_lost` replay dead-end lacked an API test. | fixed: `test_replay_of_failed_kept_job_returns_failed_without_start`. |
+
+## 2026-12-19 · impl-review · phase 01 · round 4 · contract follow-up · changes-requested
+Reviewer: contract ✅. Diff base: `4f64b4f5aef360dce586dd1a9c08650941ec5f91` (working tree).
+
+| ID | Sev | Lens | Finding | Resolution |
+| --- | --- | --- | --- | --- |
+| R4-1 | Major | contract | Terminal-job activity test only checked error type; reverting `_active_job` on `prepare_media`/`finalize_transcript` still passed because other missing-input errors share `internal_error`. | fixed: assert exact `job <id> is no longer active` / `no longer exists` messages for all three activities across cancelled/failed/complete/deleted. |
+| R4-2 | Nit | contract | Only initial running-mark refusal tested. | fixed: `test_refused_later_running_mark_stops_before_remaining_work` (upload and URL). |
+| R4-3 | Nit | contract | R1 "without resolving" untested. | fixed: `test_replay_does_not_resolve_engine`. |
+| R4-4 | Nit | contract | Stored engine immutability not asserted in drift tests. | fixed: normal and race drift tests assert replayed and stored engine. |
+| R4-5 | Nit | contract | Queued `cancel_requested` replay early return untested. | fixed: `test_replay_of_cancel_requested_queued_job_does_not_start`. |
+| R4-6 | Nit | contract | Replay start failure whose probe finds workflow (200 replay) untested. | fixed: `test_replay_start_failure_with_workflow_present_returns_200`. |
+| R4-7 | Nit | contract | Settings `fetch_wall_timeout_sec` propagation untested. | fixed: `test_url_workflow_input_uses_settings_fetch_timeout`. |
+| R4-8 | Nit | contract | Docs omitted that rejection-with-workflow returns 202. | fixed: module docstring, route descriptions, `docs/api.md`, `docs/architecture.md` qualify confirmed rejection; OpenAPI regenerated. |
+| R4-9 | Nit | contract | Duplicated test-local start helpers/hardcoded workflow ids. | fixed: shared `transcription_workflow_id` used in new tests; remaining local helper duplication accepted as test-local orchestration. |
+| R4-10 | Nit | contract | Duplicated error-construction helpers. | fixed: merged into `_start_failure_error`. |
+| R4-11 | Nit | contract | Fake duplicate workflow-ID guard never exercised. | fixed: `test_recording_gateway_rejects_duplicate_workflow`. |
+
+## 2026-12-19 · impl-review · phase 01 · round 5 · passed
+Diff base: `4f64b4f5aef360dce586dd1a9c08650941ec5f91` (working tree, uncommitted changes included).
+Reviewers: contract ✅ · failure and retry ✅ · scope and composition ✅ (fresh).
+Lenses run: all three (review profile `none`, risk `rigorous` → `full`).
+Reports: `reviews/impl-round5-contract.md`, `reviews/impl-round5-failure.md`, `reviews/impl-round5-scope.md`.
+
+| ID | Sev | Lens | Finding | Resolution |
+| --- | --- | --- | --- | --- |
+| R5-1 | Nit | contract | Test-local `competing_start`/`reject_after_landing` closures duplicated across API/URL tests and differ in attempt recording. | accepted: test-local orchestration around the shared `RecordingGateway` seam; no production code impact. |
+| R5-2 | Nit | scope | Real-Temporal duplicate replay via `TemporalGateway`/`REJECT_DUPLICATE` not driven end-to-end. | accepted: RPC classification unit tests, fake duplicate guard, helper probe, and real-Temporal workflow race tests cover the path. |
+| R5-3 | Nit | failure, scope | Failed-start branches and replay probe-failure branch did not refresh a row deleted/terminated during probe; 503 could carry stale `Location`. | fixed: `_refresh_start_outcome` re-reads after probe failures and failed-start probes; tests `test_failed_start_replay_returns_404_when_job_deleted_during_probe`, `test_replay_failed_start_returns_refreshed_terminal_job`, `test_replay_probe_failure_refreshes_cancelled_or_deleted_job`. |
+| R5-4 | Nit | failure | `mark_job` refusal log mislabeled queued `cancel_requested` refusals as gone/finished. | fixed: log now names gone, finished, or cancellation requested; pinned by `test_mark_job_logs_cancel_requested_refusal`. |
+| R5-5 | Nit | scope | URL absence-then-replay and stored-row restart field coverage missing. | fixed: `test_url_replay_start_after_other_attempt_observes_absence_keeps_job` and `test_url_replay_starts_missing_workflow_from_stored_row`. |
+
+Round 5 outcome: no Blocker or Major open; all fixable Nits resolved and accepted Nits stated with reasons. `impl_review.status` remains `passed`.

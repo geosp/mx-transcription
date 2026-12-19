@@ -75,57 +75,63 @@ as landed.
 
 ## D4 · Safety matrix and helper shape
 
-| Start call | Probe after failure | Conclusion | New upload submission | Replay (upload/URL) |
+| Start call | Probe after failure | Conclusion | New upload/URL submission | Replay (upload/URL) |
 | --- | --- | --- | --- | --- |
 | succeeded | — | started | 202 + `Location` | 200 replay |
 | rejected | finds workflow | started | 202 + `Location` | 200 replay |
-| rejected | absent or probe failed | `_StartRejected` | rollback, 503, no `Location` | 503 + `Location`, keep |
+| rejected | confirmed absent | `_StartRejected` | 503 + `Location`, keep | 503 + `Location`, keep |
+| rejected | probe failed | `_StartUnconfirmed` | 503 + `Location`, keep | 503 + `Location`, keep |
 | uncertain | finds workflow | started | 202 + `Location` | 200 replay |
 | uncertain | absent | `_StartUnconfirmed` | 503 + `Location`, keep | 503 + `Location`, keep |
 | uncertain | probe failed | `_StartUnconfirmed` | 503 + `Location`, keep | 503 + `Location`, keep |
 
 ```python
-async def _ensure_workflow_started(job, services, settings, *, replay) -> None:
-    if job.status != "queued":
-        return
+async def _ensure_workflow_started(job, services, settings, *, replay) -> JobRecord:
+    job = await _get_job(services, job.id)
+    if job.status != "queued" or job.cancel_requested:
+        return job
+    if replay:
+        try:
+            if await services.workflows.workflow_status(job.workflow_id) is not None:
+                return await _get_job(services, job.id)
+        except Exception as exc:
+            raise _StartUnconfirmed() from exc
+        job = await _get_job(services, job.id)
+        if job.status != "queued" or job.cancel_requested:
+            return job
     try:
-        if replay and await services.workflows.workflow_status(job.workflow_id) is not None:
-            return
         await services.workflows.start_transcription(_workflow_input(job, settings))
-    except WorkflowStartRejected:
-        try:
-            if await services.workflows.workflow_status(job.workflow_id) is not None:
-                return
-        except Exception:
-            pass  # the rejection is authoritative; a failed probe adds nothing
-        raise _StartRejected() from None
+    except WorkflowStartRejected as exc:
+        current, probe_failed = await _probe(services, job, exc, rejected=True)
+        if current is not None:
+            return current
+        if probe_failed:
+            raise _StartUnconfirmed() from exc
+        raise _StartRejected() from exc
     except Exception as exc:
-        try:
-            if await services.workflows.workflow_status(job.workflow_id) is not None:
-                return
-        except Exception:
-            logger.warning("could not confirm workflow start for job %s", job.id)
+        current, _ = await _probe(services, job, exc, rejected=False)
+        if current is not None:
+            return current
         raise _StartUnconfirmed() from exc
+    return await _get_job(services, job.id)
 ```
 
-`_StartRejected` / `_StartUnconfirmed` are module-internal in `transcriptions.py` — they
-carry no HTTP semantics themselves; the callers map them (D5). `_ensure_url_started` becomes
-a thin caller mapping both to the URL contract's 503 + `Location`. Both failure outcomes log
-a WARNING naming the classification and the job id — today's `logger.exception`
-(`transcriptions.py:594`) is the only server-side trace of a failed start and must survive
-the handler rework.
+A failed probe returns `(None, True)` and is classified unresolved; it never proves absence.
+`_StartRejected` means a definitive rejection plus a successful probe confirming absence.
+Callers map both `_StartRejected` and `_StartUnconfirmed` to 503 with `Location` and keep the
+row and source (D5, D7); the two details differ: confirmed rejection keeps "could not start
+the transcription workflow", unresolved keeps "workflow start unconfirmed; retry with the
+same Idempotency-Key". Both log WARNINGs with the classification and job id. `_StartRejected`
+/ `_StartUnconfirmed` are module-internal in `transcriptions.py`.
 
 The upload replay path gains the confirmation call: normal replay (after streaming) and the
 `DuplicateIdempotencyKey` race path both do `_replay` then
 `_ensure_workflow_started(existing, ..., replay=True)`, mirroring the URL path's lines
 702-704 and 738-740. The race branch recomputes the fingerprint against the reloaded
 winner's engine (`parsed.engine or existing.engine`) before comparing — D2 applies to the
-race path too. Under the race, the loser may start the workflow before the winner;
-the winner's start then hits `ALREADY_EXISTS` → uncertain → probe finds it → 202. One
-workflow either way. The reverse overlap — the winner's definitive-rejection rollback
-deleting the row after the loser's confirm started the workflow — orphans the workflow,
-which dies at `prepare_media` when the job is gone; narrow, self-limiting, no worse than
-today (plan.md, Risks).
+race path too. Under the race, the loser may start the workflow before the winner; the
+winner's start then hits `ALREADY_EXISTS` → uncertain → probe finds it → 202. One workflow
+either way.
 
 The probe inherits the Temporal client's deadlines: a half-dead Temporal can delay the
 response, exactly as `_ensure_url_started` does today (`transcriptions.py:628`). Not a
@@ -135,11 +141,12 @@ regression; bounding the probe is out of scope.
 
 | Case | Status | Body code | `Location` | Row / files |
 | --- | --- | --- | --- | --- |
-| New upload, started (incl. probe-found after failure) | 202 | — | yes | kept |
-| New upload, definitive rejection, absent | 503 | `workflow_unavailable` | no | deleted |
-| New upload, uncertain | 503 | `workflow_unavailable` | yes | kept, `queued` |
+| New upload/URL, started (incl. probe-found after failure) | 202 | — | yes | kept |
+| New upload/URL, confirmed rejection, absent | 503 | `workflow_unavailable` | yes | kept, `queued` |
+| New upload/URL, rejection + failed probe | 503 | `workflow_unavailable` | yes | kept, `queued` |
+| New upload/URL, uncertain | 503 | `workflow_unavailable` | yes | kept, `queued` |
 | Replay, confirmed or running | 200 | — (`Idempotent-Replayed: true`) | yes | kept |
-| Replay, unconfirmable | 503 | `workflow_unavailable` | yes | kept, `queued` |
+| Replay, unconfirmable or rejected | 503 | `workflow_unavailable` | yes | kept, `queued` |
 | Replay, fingerprint mismatch | 409 | `idempotency_conflict` | — | kept |
 
 A kept `queued` job whose workflow is truly absent is failed `workflow_lost` by the existing
@@ -151,7 +158,7 @@ the client uses a new one. The sequence is natural for a 503'd client (poll `Loc
 recovery → `failed` → retry the key), it hits exactly the submissions whose workflow never
 started, and the URL path has it today; pre-plan uploads recovered only by losing the row
 (M2). Accepted: the failure is explicit on the job, and restarting terminal jobs is out of
-scope (Non-goals).
+scope (Non-goals). The same applies to jobs kept after a definitive rejection (D7).
 
 ## Tests · new and changed, with expected pre-fix behavior
 
@@ -164,7 +171,8 @@ In `tests/test_api.py` unless noted; the `wav` fixture and `submit` helper alrea
 | `test_upload_recovers_lost_start_acknowledgement` | R3, R6 | 503, row and files deleted |
 | `test_uncertain_start_failure_keeps_job` (rewrite of `test_workflow_start_failure_rolls_back`) | R3 | 503, row and files deleted |
 | `test_unreachable_temporal_keeps_upload_job` | R3, R5 | 503, row and files deleted |
-| `test_definitive_rejection_rolls_back_new_upload` | R4 | passes pre-fix (pins the preserved contract) |
+| `test_definitive_rejection_keeps_new_upload` (F1 rewrite of `test_definitive_rejection_rolls_back_new_upload`) | R4, D7 | 503 without `Location`, row and files deleted |
+| `test_definitive_rejection_with_failed_probe_keeps_new_upload` | R4, D7 | 503 without `Location`, row and files deleted |
 | `test_definitive_rejection_with_workflow_present_returns_202` | R4 | 503, row deleted |
 | `test_replay_starts_missing_workflow` | R5 | 200 but no second start (replay never confirms) |
 | `test_race_path_confirms_the_winner_s_job` | R5 | 200 but no confirmation (same) |
@@ -208,3 +216,53 @@ start failure) and the route description are updated to match;
   assertions complete the suite. `RecordingGateway` now rejects a duplicate deterministic workflow
   ID, matching Temporal's `REJECT_DUPLICATE` intent; `lose_start_ack` and `stub_race_lookups` live
   in `tests/conftest.py`.
+
+## D7 · No destructive rollback on failed start
+
+A failed start never deletes the job row or source media; recovery uses the original key and
+`Location`, and only explicit `DELETE` removes a terminal job. The original upload handler
+deleted on a definitive rejection after a status probe, which was unsafe in two ways: a
+failed probe is not proof of absence, and a concurrent keyed replay (or race-path loser) can
+start the workflow after the probe observes absence and before the delete, orphaning a live
+workflow and destroying media the client may need. Conditional rollback keyed on the row
+alone cannot close the gap without unsafe distributed claims across PostgreSQL and Temporal,
+so retaining state is the simplest safe behavior and matches the URL path. Tests:
+`test_definitive_rejection_keeps_new_upload`,
+`test_definitive_rejection_with_failed_probe_keeps_new_upload`,
+`test_concurrent_new_upload_and_keyed_replay_keep_job_and_single_workflow`,
+`test_replay_start_after_other_attempt_observes_absence_keeps_job`,
+`test_url_definitive_rejection_keeps_new_job`.
+
+## D8 · Running-state transition guard
+
+`JobRepository.mark(..., "running")` requires an active row, and refuses the queued-to-running
+startup transition when `cancel_requested` is true (the database update is the atomic guard;
+later running marks on an active job keep prior behavior). `TranscriptionWorkflow`
+reads the boolean result of every running mark and stops before the next activity when it is
+refused, marking an active cancellation-requested row cancelled; a late workflow therefore
+performs no fetch, prepare, transcribe or finalize work and writes no artifacts for a
+terminal, deleted or cancellation-requested job. CPU media activities (`fetch_media`,
+`prepare_media`, `finalize_transcript`) also refuse terminal or missing jobs. Submission
+re-reads stay as defense but are not treated as atomic with Temporal. Tests:
+`test_running_mark_rejects_cancelled_and_missing_jobs`,
+`test_media_activities_refuse_terminal_jobs`,
+`test_cancellation_between_read_and_workflow_start_stops_before_media`,
+`test_late_workflow_start_against_cancelled_or_deleted_job_stops_before_media` (upload and
+URL parametrized).
+
+## Remediation notes · 2026-12-19 (independent implementation review F1/F2)
+
+- **F1 — unsafe rollback during concurrent startup.** `_probe_failed_start` now returns
+  `(current_row, probe_failed)`; a raised probe is unresolved (`_StartUnconfirmed`), not
+  absence. The upload handler no longer deletes on `_StartRejected`; every failed start
+  maps to 503 `workflow_unavailable` with `Location` and keeps the row/source, matching the
+  URL path. New deterministic tests cover rejection + failed probe, competing original/replay
+  starts, replay starting after an observed absence, and URL rejection retention, preserving
+  original job id/source and at most one workflow.
+- **F2 — cancellation and late workflow start.** The queued-to-running startup mark refuses
+  `cancel_requested` rows in the database update; every running mark requires an active row;
+  the workflow checks mark results and stops on refusal; CPU media activities refuse
+  terminal/missing jobs. Deterministic Temporal tests
+  use explicit events/hooks for cancellation between the final read and start, late starts
+  against cancelled and deleted jobs (upload and URL), and assert no fetch/engine calls,
+  normalized audio, segments or transcript artifacts.
