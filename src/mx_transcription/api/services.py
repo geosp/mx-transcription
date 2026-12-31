@@ -48,6 +48,21 @@ from mx_transcription.workers.types import (
 
 CAPABILITIES_TTL_SEC = 30.0
 
+# RPC statuses where Temporal guarantees the workflow was never scheduled.
+DEFINITIVE_START_REJECTIONS = frozenset(
+    {
+        RPCStatusCode.INVALID_ARGUMENT,
+        RPCStatusCode.UNAUTHENTICATED,
+        RPCStatusCode.PERMISSION_DENIED,
+        RPCStatusCode.NOT_FOUND,
+        RPCStatusCode.FAILED_PRECONDITION,
+    }
+)
+
+
+class WorkflowStartRejected(Exception):
+    """Temporal definitively refused the start; nothing was scheduled."""
+
 
 class WorkflowGateway(Protocol):
     async def start_transcription(self, job: TranscriptionInput) -> None: ...
@@ -68,13 +83,18 @@ class TemporalGateway:
         self.client = client
 
     async def start_transcription(self, job: TranscriptionInput) -> None:
-        await self.client.start_workflow(
-            TRANSCRIPTION_WORKFLOW,
-            job,
-            id=transcription_workflow_id(job.job_id),
-            task_queue=CPU_TASK_QUEUE,
-            id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
-        )
+        try:
+            await self.client.start_workflow(
+                TRANSCRIPTION_WORKFLOW,
+                job,
+                id=transcription_workflow_id(job.job_id),
+                task_queue=CPU_TASK_QUEUE,
+                id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+            )
+        except RPCError as exc:
+            if exc.status in DEFINITIVE_START_REJECTIONS:
+                raise WorkflowStartRejected(str(exc)) from exc
+            raise
 
     async def cancel(self, workflow_id: str) -> bool:
         try:

@@ -201,10 +201,18 @@ class JobRepository:
         *,
         only_if_active: bool,
         fence_attempt: int | None = None,
+        refuse_cancelled_start: bool = False,
     ) -> bool:
         stmt = update(TranscriptionJob).where(TranscriptionJob.id == job_id)
         if only_if_active:
             stmt = stmt.where(TranscriptionJob.status.in_(ACTIVE_STATUSES))
+        if refuse_cancelled_start:
+            stmt = stmt.where(
+                or_(
+                    TranscriptionJob.status != "queued",
+                    TranscriptionJob.cancel_requested.is_(False),
+                )
+            )
         if fence_attempt is not None:
             # A progress write may land only while no higher attempt has already committed
             # the source, so a timed-out zombie cannot drag stage/progress backward.
@@ -229,7 +237,8 @@ class JobRepository:
         error_code: str | None = None,
         error_message: str | None = None,
     ) -> bool:
-        """Set the status; False when the job is gone or already terminal."""
+        """Set the status; False when the job is gone, terminal, or (when starting a queued
+        job) cancellation was requested."""
         values: dict[str, Any] = {"status": status}
         now = utcnow()
         if stage is not None:
@@ -275,7 +284,12 @@ class JobRepository:
                         delete(Artifact).where(Artifact.job_id == job_id, Artifact.kind == "source")
                     )
                     return True
-        return await self._update(job_id, values, only_if_active=True)
+        return await self._update(
+            job_id,
+            values,
+            only_if_active=True,
+            refuse_cancelled_start=status == "running",
+        )
 
     async def set_progress(
         self,

@@ -1,0 +1,52 @@
+# Design review · round 1 · zoom out · 2026-12-18
+
+Re-typed from the reviewer's result (no transcript source for this harness).
+
+I've reviewed the plan, notes, phase file, ADR-0001, and the relevant code (`api/transcriptions.py`, `api/services.py`, `api/uploads.py`, `api/engines.py`, `persistence/repositories.py`, `persistence/models.py`, `workers/*`, `config.py`, the test suite, `docs/api.md`, `docs/architecture.md`, and the prior round-1 reviews in the plan folder). Note: the sandbox denies shell commands, so I verified statically by reading rather than re-running the suite or git; the baseline claims match what the prior codebase-fit review recorded.
+
+## 1. Root cause — yes, with one gap
+
+The plan attacks causes, not symptoms: M1's cause (gate ordered before the key lookup, plus a fingerprint that embeds the request-time resolved engine) is fixed by D1's reordering and D2's stored-engine fingerprint; M2's cause (unconditional delete on any start exception, with no confirmation) is fixed by D3/D4/D5. Unifying the two submission paths behind one helper (D4/D6) removes the divergence that let M2 exist on one path only. The gap: the fingerprint half of M1's root cause is fixed only for uploads — the URL path still fingerprints against the request-time resolved default (finding M-2), so the root cause survives on the sibling path even though R2 reads as universal.
+
+## 2. Simplicity — no speculative work found
+
+The smallest plausible alternative (keep the job on *every* start failure, drop `WorkflowStartRejected`/classification/R4 entirely) would be smaller and risk-free, but R4 explicitly pins today's rollback for definitive rejections, so given R1–R6 the plan is near-minimal. D6's `_workflow_input` is forced by D4's job-record signature, not a future need. The multi-engine drift scenario is stated (R2, Assumptions), so the drift test is not building for an unstated future.
+
+## 3. Placement — good
+
+`WorkflowStartRejected` sits next to `TemporalGateway` (`services.py`), the helper replaces `_ensure_url_started` in place (`transcriptions.py:605`), the recording fake shares the one gateway seam (`tests/fakes/workflows.py`), and the lookup rides the existing unique index on `idempotency_key` (`persistence/models.py:83`). It also retires the orchestration divergence the URL plan's own review had flagged open (`docs/plans/2026-12-13-url-ingestion/reviews.md:127`).
+
+## 4. Failure modes — mostly sound; gaps below
+
+Double-run safety holds: unique key on insert (`repositories.py:153-156`), deterministic workflow ID + `REJECT_DUPLICATE` (`services.py:74-76`) means even concurrent replays of a `queued` job with an absent workflow produce at most one workflow; deletes are idempotent. `DEADLINE_EXCEEDED`/`UNAVAILABLE` are classified uncertain (notes.md#d3), so a lost start acknowledgement converges via probe. Step-failure halves I checked: `put_file`→`create` failure still cleans the prefix and frees the key (`transcriptions.py:569-571`); the `create`→`artifacts.put` hole (orphan `queued` row, key occupied, workflow never started) is pre-existing and explicitly out of scope (Non-goals: persistence/P2 items). Two overlap/volume gaps are findings N-6 and N-7 below.
+
+## 5. Rollout — said, with two caveats
+
+Single deploy, no migration/backfill is correct (no schema change is needed; the unique index already exists), and revert-the-commit rollback is workable — but it leans on `reconcile_job`, which is pull-only (N-7), and the docs deliverable misses `docs/architecture.md` (M-3). The "one contract test" claim checks out: only `test_workflow_start_failure_rolls_back` (`tests/test_api.py:283`) changes; every other existing test stays green under the rewrite (replays still see a recorded start, URL behavior is identical, `test_openapi.py` is covered by 4.1).
+
+## Findings
+
+### Major
+
+**M-1 · plan.md, Assumptions (first bullet) vs D4, notes.md#d4 and Risks — the stated deletion-safety property is false.**
+Assumptions says: "D4's probe runs before any conclusion: a misclassified status deletes a job only when the probe also confirms the workflow is absent" (plan.md:197-199). But D4 says "A failed probe after a definitive rejection still concludes rejection — the refusal is authoritative" (plan.md:173-174), the safety matrix row is "rejected | absent **or probe failed** | `_StartRejected` | rollback" (notes.md:79), and the pseudocode swallows the probe exception and still raises `_StartRejected` (notes.md:96-98). So a misclassified definitive rejection deletes the job and media when the probe *fails* — no probe ever confirms absence. Risks describes this window correctly (plan.md:217-219), which makes the Assumptions sentence the outlier; for a `persistence`-triggered plan this is the sentence a reviewer relies on. Reword to match D4/Risks: deletion occurs on definitive rejection when the probe is absent **or fails**.
+
+**M-2 · plan.md R2 vs phase tasks 3.2/3.3 — R2 is written generally but delivered for uploads only; the URL path keeps the identical drift defect.**
+R2: "When a request omits the engine, its replay fingerprint must be computed against the engine stored on the existing job" (plan.md:98-104) — no upload qualifier, unlike R5's explicit "(upload or URL)". Task 3.3 applies `parsed.engine or existing.engine` only to the upload handler; task 3.2 touches only the URL helper. The URL path resolves the engine and fingerprints *before* the replay lookup (`src/mx_transcription/api/transcriptions.py:697-704`), so after a default-engine change a URL replay still answers 409 `idempotency_conflict` — exactly the mechanism D2 rejects for uploads ("a config change turns an identical retry into 409/503", plan.md:150-152). Consequently the Why's claim "The URL path looks the key up first and does not have this defect" (plan.md:36-37) is only half true: it lacks the gate defect but keeps the fingerprint defect. Impact is theoretical today (single installed engine; drift unreachable via the admin API — Assumptions), but either scope R2 to uploads explicitly or extend the one-line fix to the URL replay branch; leaving it unlisted in Non-goals contradicts D4/D6's "divergence is the defect class this plan fixes" rationale.
+
+**M-3 · phase 01 task 4.1 vs docs/architecture.md:87 — the docs deliverable misses a published description of the changed behavior.**
+architecture.md:87 states: "When the file part starts, the API resolves the engine ... Only then does it accept the file ... If Temporal refuses, the row and files are removed (503)." Both sentences become false under the plan (keyed replays are looked up before engine resolution; only definitive rejections remove the row and files). The plan's docs list covers the module docstring, route description, `docs/api.md` and `openapi.json` — the same contract text it updates in api.md line 29 — but not architecture.md, which the repo's own convention updates for behavior changes (the URL plan's "What changes" includes "Docs: api, architecture ..."). An implementer following task 4.1 exactly ships a stale architecture doc.
+
+### Nits
+
+- N-1 · phases/01 task 3.3 — spells out the new-submission exception mapping but not the replay caller's; an implementer could let `_StartUnconfirmed` escape as a 500 on upload replays (the rule exists in D4/notes.md#d4 but the task doesn't cite it).
+- N-2 · plan.md Risks bullet 2 — overclaims the replay-restart benefit: if the dead workflow is still within Temporal retention, `REJECT_DUPLICATE` refuses the restart (`ALREADY_EXISTS` → uncertain), the probe then *finds* the closed execution (`workflow_status` returns its terminal status name, `services.py:88-95`), and no fresh workflow starts; the benefit holds only when the execution is truly absent.
+- N-3 · phases/01 tasks — R2 scenarios 2 and 3 are pinned by no task: 2.2 covers only default drift; "retry naming engine B → 409" has no test anywhere, and "different file → 409" is unpinned (the existing `test_idempotency`, tests/test_api.py:277-278, covers only a different-language retry).
+- N-4 · plan.md frontmatter vs reviews/ — `design_review: { status: none, rounds: 0 }` and an empty reviews.md, yet `reviews/round1-fresh-reader.md` and `reviews/round1-codebase-fit.md` (2026-12-18) exist; the tracked state doesn't reflect the round.
+- N-5 · plan.md D6 — "the values are identical because `create` stored them" is imprecise for `fetch_wall_timeout_sec`: it is not stored by `create`; uploads currently get the dataclass default 1800.0 (`workers/types.py:46`) while `_workflow_input` will pass `settings.fetch_timeout_sec` (`config.py:84`) — identical only at defaults, and unused for uploads because `source_url` is null (`workers/workers.py:125` → `workers/workflows.py:125`). Harmless, but the claim should not lean on `create`.
+- N-6 · plan.md R5/D4, notes.md#d4 race paragraph — the overlap of a concurrent same-key *rollback* with the insert-race *confirm* is unanalyzed: the winner's definitive-rejection rollback can delete the row and files after the loser's confirm has started the winner's workflow, leaving an orphan workflow that dies at `prepare_media` ("job ... no longer exists", `workers/cpu_activities.py:146-150`) while the loser holds a 200 for a job that 404s; narrow, self-limiting and no worse than today, but worth one Risks line.
+- N-7 · plan.md Summary/Assumptions/Risks vs code — `reconcile_job` is presented as "the safety net" but is pull-only: its only callers are the job GET (`transcriptions.py:391`) and the SSE idle reconcile (`:838`); architecture.md:110 itself says "when it is next read or streamed". Kept jobs nobody reads stay `queued` indefinitely, each holding a source file up to the 2 GB default (`config.py:63`); the risk mitigation should say so and name operator cleanup.
+- N-8 · plan.md D5/Assumptions — the fixed 503 message "retry with the same Idempotency-Key" is sent even to keyless clients that sent no key (acknowledged for URL parity, but the advice is inoperable for them; a key-aware message or a `Location`-only variant would be clearer).
+- N-9 · notes.md#d4 pseudocode — the status probe has no bounded deadline; a half-dead Temporal hangs the submission request (inherited from `_ensure_url_started`, `transcriptions.py:628`, so not a regression — bound it or note it).
+
+No Blocker findings: the plan is implementable as written, every cited file/line/test in the Why and notes checks out against the code, and the D3 status set is conservative with the uncertain default keeping data.

@@ -177,6 +177,29 @@ async def run_url_source_fields(sessions: Any) -> None:
     await jobs.delete(job.id)
 
 
+async def run_running_mark_rejects_cancelled_and_missing_jobs(sessions: Any) -> None:
+    jobs = JobRepository(sessions)
+    job = await jobs.create(job_values())
+    assert await jobs.request_cancel(job.id)
+    assert not await jobs.mark(job.id, "running", stage="preparing", progress=0.0)
+    unchanged = await jobs.get(job.id)
+    assert unchanged is not None and unchanged.status == "queued"
+    assert unchanged.cancel_requested is True
+    assert await jobs.mark(job.id, "cancelled", stage="done")
+    assert not await jobs.mark(job.id, "running", stage="transcribing", progress=0.1)
+    gone = await jobs.create(job_values())
+    assert await jobs.delete(gone.id)
+    assert not await jobs.mark(gone.id, "running", stage="preparing", progress=0.0)
+    running = await jobs.create(job_values())
+    assert await jobs.mark(running.id, "running", stage="preparing", progress=0.0)
+    assert await jobs.request_cancel(running.id)
+    assert await jobs.mark(running.id, "running", stage="transcribing", progress=0.1)
+    assert await jobs.mark(running.id, "cancelled", stage="done")
+
+
+async def test_running_mark_rejects_cancelled_and_missing_jobs(sessions: Any) -> None:
+    await run_running_mark_rejects_cancelled_and_missing_jobs(sessions)
+
 async def test_job_lifecycle(sessions: Any) -> None:
     await run_job_lifecycle(sessions)
 

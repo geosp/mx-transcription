@@ -10,7 +10,9 @@
 keys, and small metadata, and use bounded retries. Cancellation waits for the active
 step to stop before recording `cancelled`. A status write finishes if cancellation
 arrives mid-write. The workflow then propagates cancellation before starting another
-step. A final status write preserves the outcome already reached.
+step. A final status write preserves the outcome already reached. If a running-state
+write is refused because the job is terminal, deleted or cancellation was requested,
+the workflow stops before the next activity.
 
 Adapted from MxWhisper `app/workflows/transcribe/workflow.py` (00d5f45) for the steps
 and IDs-only payloads, and from mx-tts-engine `workers/workflows.py` (9374bcb) for the
@@ -124,7 +126,10 @@ class TranscriptionWorkflow:
         try:
             if input.source_url:
                 step = "downloading"
-                await self._mark(MarkJobInput(job_id, "running", stage="downloading", progress=0.0))
+                if not await self._mark_running(
+                    MarkJobInput(job_id, "running", stage="downloading", progress=0.0)
+                ):
+                    return "stopped"
                 await workflow.execute_activity(
                     FETCH_MEDIA_ACTIVITY,
                     FetchMediaInput(job_id=job_id, url=input.source_url),
@@ -138,16 +143,20 @@ class TranscriptionWorkflow:
                 )
                 # `downloading` ends at 0.05; the preparing mark resumes from there so
                 # progress never moves backward (D5).
-                await self._mark(
+                if not await self._mark_running(
                     MarkJobInput(
                         job_id,
                         "running",
                         stage="preparing",
                         progress=stage_progress("downloading", 1.0),
                     )
-                )
+                ):
+                    return "stopped"
             else:
-                await self._mark(MarkJobInput(job_id, "running", stage="preparing", progress=0.0))
+                if not await self._mark_running(
+                    MarkJobInput(job_id, "running", stage="preparing", progress=0.0)
+                ):
+                    return "stopped"
             step = "preparing"
             prepared = await workflow.execute_activity(
                 PREPARE_MEDIA_ACTIVITY,
@@ -161,7 +170,10 @@ class TranscriptionWorkflow:
             )
 
             step = "transcribing"
-            await self._mark(MarkJobInput(job_id, "running", stage="transcribing", progress=0.1))
+            if not await self._mark_running(
+                MarkJobInput(job_id, "running", stage="transcribing", progress=0.1)
+            ):
+                return "stopped"
             transcribed = await workflow.execute_activity(
                 TRANSCRIBE_AUDIO_ACTIVITY,
                 TranscribeAudioInput(
@@ -184,7 +196,10 @@ class TranscriptionWorkflow:
             )
 
             step = "finalizing"
-            await self._mark(MarkJobInput(job_id, "running", stage="finalizing", progress=0.9))
+            if not await self._mark_running(
+                MarkJobInput(job_id, "running", stage="finalizing", progress=0.9)
+            ):
+                return "stopped"
             await workflow.execute_activity(
                 FINALIZE_TRANSCRIPT_ACTIVITY,
                 FinalizeTranscriptInput(
@@ -214,10 +229,10 @@ class TranscriptionWorkflow:
         await self._mark(MarkJobInput(job_id, "complete", stage="done", progress=1.0), final=True)
         return "complete"
 
-    async def _mark(self, mark: MarkJobInput, *, final: bool = False) -> None:
+    async def _mark(self, mark: MarkJobInput, *, final: bool = False) -> bool:
         """Write a job status. `final` marks end the job, so a cancellation arriving
         during the write is not re-raised; the write itself still completes."""
-        await _finish_uninterruptible(
+        return await _finish_uninterruptible(
             workflow.execute_activity(
                 MARK_JOB_ACTIVITY,
                 mark,
@@ -228,3 +243,9 @@ class TranscriptionWorkflow:
             ),
             rethrow_cancellation=not final,
         )
+
+    async def _mark_running(self, mark: MarkJobInput) -> bool:
+        if await self._mark(mark):
+            return True
+        await self._mark(MarkJobInput(mark.job_id, "cancelled", stage="done"), final=True)
+        return False

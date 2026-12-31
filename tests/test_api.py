@@ -10,17 +10,28 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
+from mx_transcription.api import transcriptions as transcriptions_api
 from mx_transcription.api.auth import issue_sse_token
-from mx_transcription.api.services import Services
+from mx_transcription.api.services import Services, WorkflowStartRejected
 from mx_transcription.config import Settings
-from mx_transcription.persistence.models import EngineConfig
-from tests.conftest import ADMIN, API_KEY, AUTH
+from mx_transcription.persistence.models import EngineConfig, TranscriptionJob
+from mx_transcription.workers.types import transcription_workflow_id
+from tests.conftest import (
+    ADMIN,
+    API_KEY,
+    AUTH,
+    allow_any_gate,
+    drift_default_engine,
+    lose_start_ack,
+    stub_race_lookups,
+)
 from tests.fakes.engine import FakeEngine
 from tests.fakes.workflows import RecordingGateway
 from tests.media import requires_ffmpeg, sine
@@ -274,20 +285,801 @@ async def test_idempotency(api: httpx.AsyncClient, gateway: RecordingGateway, wa
     assert first.status_code == 202 and again.status_code == 200
     assert again.headers["idempotent-replayed"] == "true"
     assert again.json()["id"] == first.json()["id"] and len(gateway.started) == 1
+    assert len(gateway.start_attempts) == 1
     other = await submit(api, wav, fields={"language": "es"}, headers=headers)
     assert other.status_code == 409 and other.json()["code"] == "idempotency_conflict"
     empty = await submit(api, wav, headers={"Idempotency-Key": " "})
     assert empty.status_code == 422
 
 
-async def test_workflow_start_failure_rolls_back(
+async def test_replay_while_engine_is_down(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    fake_engine: FakeEngine,
+    wav: bytes,
+) -> None:
+    headers = {"Idempotency-Key": "engine-down-replay"}
+    first = await submit(api, wav, headers=headers)
+    assert first.status_code == 202, first.text
+    fake_engine.down = True
+    again = await submit(api, wav, headers=headers)
+    assert again.status_code == 200, again.text
+    assert again.headers["idempotent-replayed"] == "true"
+    assert again.json()["id"] == first.json()["id"]
+    assert len(gateway.started) == 1
+    assert len(gateway.start_attempts) == 1
+
+
+async def test_fresh_keyed_submission_is_still_gated(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    fake_engine: FakeEngine,
+    wav: bytes,
+) -> None:
+    headers = {"Idempotency-Key": "fresh-key-gate"}
+    fake_engine.down = True
+    down = await submit(api, wav, headers=headers)
+    assert down.status_code == 503 and down.json()["code"] == "engine_unavailable"
+    fake_engine.down = False
+    unknown = await submit(api, wav, fields={"engine": "nope"}, headers=headers)
+    assert unknown.status_code == 422 and unknown.json()["code"] == "validation_error"
+    assert (await services.jobs.recent())[0] == 0
+    assert gateway.started == []
+    accepted = await submit(api, wav, headers=headers)
+    assert accepted.status_code == 202 and len(gateway.started) == 1
+
+
+async def test_replay_refreshes_job_after_concurrent_cancel(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"Idempotency-Key": "refresh-cancel"}
+    gateway.fail_start = True
+    first = await submit(api, wav, headers=headers)
+    assert first.status_code == 503
+    total, jobs = await services.jobs.recent()
+    assert total == 1
+    job = jobs[0]
+    gateway.fail_start = False
+    gateway.started.clear()
+    original = transcriptions_api.receive_upload
+
+    async def cancel_during_stream(*args: Any, **kwargs: Any) -> Any:
+        upload = await original(*args, **kwargs)
+        await services.jobs.mark(job.id, "cancelled", stage="done")
+        return upload
+
+    monkeypatch.setattr(transcriptions_api, "receive_upload", cancel_during_stream)
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json()["status"] == "cancelled"
+    assert gateway.started == []
+
+
+async def test_replay_of_job_deleted_during_stream_returns_404(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"Idempotency-Key": "deleted-during-stream"}
+    first = await submit(api, wav, headers=headers)
+    assert first.status_code == 202
+    job_id = first.json()["id"]
+    gateway.started.clear()
+    original = transcriptions_api.receive_upload
+
+    async def delete_during_stream(*args: Any, **kwargs: Any) -> Any:
+        upload = await original(*args, **kwargs)
+        await services.jobs.delete(job_id)
+        return upload
+
+    monkeypatch.setattr(transcriptions_api, "receive_upload", delete_during_stream)
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 404 and replay.json()["code"] == "not_found"
+    assert gateway.started == []
+
+
+async def test_replay_honors_cancel_during_probe(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"Idempotency-Key": "cancel-during-probe"}
+    gateway.fail_start = True
+    first = await submit(api, wav, headers=headers)
+    assert first.status_code == 503
+    total, jobs = await services.jobs.recent()
+    assert total == 1
+    job = jobs[0]
+    gateway.fail_start = False
+    gateway.started.clear()
+
+    async def cancel_on_probe(workflow_id: str) -> str | None:
+        await services.jobs.mark(job.id, "cancelled", stage="done")
+        return None
+
+    monkeypatch.setattr(gateway, "workflow_status", cancel_on_probe)
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json()["status"] == "cancelled"
+    assert gateway.started == []
+
+
+async def test_replay_returns_404_when_job_deleted_during_probe(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"Idempotency-Key": "deleted-during-probe"}
+    first = await submit(api, wav, headers=headers)
+    assert first.status_code == 202
+    job_id = first.json()["id"]
+    gateway.started.clear()
+
+    async def delete_on_probe(workflow_id: str) -> str | None:
+        await services.jobs.delete(job_id)
+        return None
+
+    monkeypatch.setattr(gateway, "workflow_status", delete_on_probe)
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 404 and replay.json()["code"] == "not_found"
+    assert gateway.started == []
+
+
+async def test_new_upload_returns_404_when_job_vanishes_before_start(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_get = services.jobs.get
+    deleted = False
+
+    async def delete_on_get(job_id: str) -> Any:
+        nonlocal deleted
+        if not deleted:
+            deleted = True
+            await services.jobs.delete(job_id)
+        return await real_get(job_id)
+
+    monkeypatch.setattr(services.jobs, "get", delete_on_get)
+    response = await submit(api, wav)
+    assert response.status_code == 404 and response.json()["code"] == "not_found"
+    assert gateway.started == []
+
+
+async def test_replay_after_default_engine_change(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+) -> None:
+    headers = {"Idempotency-Key": "default-drift"}
+    first = await submit(api, wav, headers=headers)
+    assert first.status_code == 202, first.text
+    await drift_default_engine(services)
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["idempotent-replayed"] == "true"
+    assert replay.json()["id"] == first.json()["id"]
+    assert replay.json()["engine"] == "faster-whisper"
+    stored = await services.jobs.get(first.json()["id"])
+    assert stored is not None and stored.engine == "faster-whisper"
+    other_engine = await submit(api, wav, fields={"engine": "other-engine"}, headers=headers)
+    assert other_engine.status_code == 409
+    assert other_engine.json()["code"] == "idempotency_conflict"
+    other_file = await submit(api, wav + b"\x00", headers=headers)
+    assert other_file.status_code == 409
+    assert other_file.json()["code"] == "idempotency_conflict"
+    assert len(gateway.started) == 1
+
+
+async def test_upload_recovers_lost_start_acknowledgement(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lose_start_ack(gateway, monkeypatch)
+    headers = {"Idempotency-Key": "lost-upload-start"}
+    with caplog.at_level(logging.WARNING):
+        first = await submit(api, wav, headers=headers)
+    assert first.status_code == 202, first.text
+    job_id = first.json()["id"]
+    row = await services.jobs.get(job_id)
+    assert row is not None and row.status == "queued"
+    assert await services.store.size(row.source_key) == len(wav)
+    assert any(
+        f"workflow start failed for job {job_id} but workflow exists" in record.message
+        for record in caplog.records
+    )
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 200 and replay.json()["id"] == job_id
+    assert len(gateway.started) == 1
+    assert len(gateway.start_attempts) == 1
+
+
+async def test_uncertain_start_failure_keeps_job(
     api: httpx.AsyncClient, gateway: RecordingGateway, services: Services, wav: bytes
 ) -> None:
     gateway.fail_start = True
-    response = await submit(api, wav)
+    headers = {"Idempotency-Key": "uncertain-start"}
+    response = await submit(api, wav, headers=headers)
     assert response.status_code == 503 and response.json()["code"] == "workflow_unavailable"
-    assert (await services.jobs.recent())[0] == 0
-    assert not any(p.is_file() for p in services.store.root.rglob("*") if ".staging" not in p.parts)
+    total, jobs = await services.jobs.recent()
+    assert total == 1
+    row = jobs[0]
+    assert response.headers["location"] == f"{BASE}/{row.id}"
+    assert row.status == "queued"
+    assert await services.store.size(row.source_key) == len(wav)
+    gateway.fail_start = False
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 200 and replay.json()["id"] == row.id
+    assert len(gateway.started) == 1
+
+
+async def test_unreachable_temporal_keeps_upload_job(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    gateway.fail_start = True
+    gateway.unreachable = True
+    headers = {"Idempotency-Key": "temporal-down-upload"}
+    response = await submit(api, wav, headers=headers)
+    assert response.status_code == 503 and response.json()["code"] == "workflow_unavailable"
+    total, jobs = await services.jobs.recent()
+    assert total == 1
+    row = jobs[0]
+    assert response.headers["location"] == f"{BASE}/{row.id}"
+    assert await services.store.size(row.source_key) == len(wav)
+    with caplog.at_level(logging.WARNING):
+        still_down = await submit(api, wav, headers=headers)
+    assert still_down.status_code == 503
+    assert still_down.headers["location"] == f"{BASE}/{row.id}"
+    assert any(
+        f"workflow start unconfirmed for job {row.id}: replay probe failed before start"
+        in record.message
+        for record in caplog.records
+    )
+    gateway.fail_start = False
+    gateway.unreachable = False
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 200 and replay.json()["id"] == row.id
+    assert len(gateway.started) == 1
+
+
+async def test_lost_start_ack_with_failed_probe_keeps_job(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"Idempotency-Key": "lost-ack-probe-down"}
+    lose_start_ack(gateway, monkeypatch)
+    gateway.unreachable = True
+    response = await submit(api, wav, headers=headers)
+    assert response.status_code == 503
+    assert response.json()["code"] == "workflow_unavailable"
+    total, jobs = await services.jobs.recent()
+    assert total == 1
+    job = jobs[0]
+    assert response.headers["location"] == f"{BASE}/{job.id}"
+    assert job.status == "queued"
+    assert job.source_key is not None
+    assert await services.store.size(job.source_key) == len(wav)
+    assert len(gateway.started) == 1
+    gateway.unreachable = False
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 200 and replay.json()["id"] == job.id
+    assert len(gateway.started) == 1
+
+
+async def test_definitive_rejection_keeps_new_upload(
+    api: httpx.AsyncClient, gateway: RecordingGateway, services: Services, wav: bytes
+) -> None:
+    gateway.reject_start = True
+    headers = {"Idempotency-Key": "rejected-key"}
+    response = await submit(api, wav, headers=headers)
+    assert response.status_code == 503
+    assert response.json()["code"] == "workflow_unavailable"
+    assert response.json()["detail"] == "could not start the transcription workflow"
+    job_id = response.headers["location"].rsplit("/", 1)[-1]
+    total, jobs = await services.jobs.recent()
+    assert total == 1
+    row = jobs[0]
+    assert row.id == job_id and row.status == "queued"
+    assert row.source_key is not None and await services.store.size(row.source_key) == len(wav)
+    assert gateway.started == []
+    gateway.reject_start = False
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["idempotent-replayed"] == "true"
+    assert replay.json()["id"] == job_id
+    assert len(gateway.started) == 1
+
+
+async def test_definitive_rejection_with_failed_probe_keeps_new_upload(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    gateway.reject_start = True
+    gateway.unreachable = True
+    headers = {"Idempotency-Key": "rejected-probe-down"}
+    with caplog.at_level(logging.WARNING):
+        response = await submit(api, wav, headers=headers)
+    assert response.status_code == 503
+    assert response.json()["code"] == "workflow_unavailable"
+    assert (
+        response.json()["detail"]
+        == "workflow start unconfirmed; retry with the same Idempotency-Key"
+    )
+    assert response.headers["location"].startswith(f"{BASE}/")
+    assert any(
+        "workflow start unconfirmed for job " in record.message
+        and "definitive rejection" in record.message
+        and "status probe failed" in record.message
+        for record in caplog.records
+    )
+    total, jobs = await services.jobs.recent()
+    assert total == 1
+    row = jobs[0]
+    assert row.status == "queued"
+    assert await services.store.size(row.source_key) == len(wav)
+    gateway.reject_start = False
+    gateway.unreachable = False
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json()["id"] == row.id
+    assert len(gateway.started) == 1
+
+
+async def test_replay_of_failed_kept_job_returns_failed_without_start(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+) -> None:
+    gateway.fail_start = True
+    headers = {"Idempotency-Key": "kept-then-lost"}
+    first = await submit(api, wav, headers=headers)
+    assert first.status_code == 503
+    row = (await services.jobs.recent())[1][0]
+    assert await services.jobs.mark(
+        row.id,
+        "failed",
+        stage="done",
+        error_code="workflow_lost",
+        error_message="workflow never started",
+    )
+    gateway.fail_start = False
+    attempts = len(gateway.start_attempts)
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["id"] == row.id
+    assert replay.json()["status"] == "failed"
+    assert replay.json()["error"]["code"] == "workflow_lost"
+    assert len(gateway.start_attempts) == attempts and gateway.started == []
+
+
+async def test_replay_probe_failure_refreshes_cancelled_or_deleted_job(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"Idempotency-Key": "probe-fail-refresh"}
+    first = await submit(api, wav, headers=headers)
+    assert first.status_code == 202
+    cancelled_id = first.json()["id"]
+
+    async def cancel_then_fail(workflow_id: str) -> str | None:
+        await services.jobs.mark(cancelled_id, "cancelled", stage="done")
+        raise RuntimeError("status probe unavailable")
+
+    monkeypatch.setattr(gateway, "workflow_status", cancel_then_fail)
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json()["id"] == cancelled_id and replay.json()["status"] == "cancelled"
+
+    deleted_headers = {"Idempotency-Key": "probe-fail-delete"}
+    second = await submit(api, wav, headers=deleted_headers)
+    assert second.status_code == 202
+    deleted_id = second.json()["id"]
+
+    async def delete_then_fail(workflow_id: str) -> str | None:
+        await services.jobs.delete(deleted_id)
+        raise RuntimeError("status probe unavailable")
+
+    monkeypatch.setattr(gateway, "workflow_status", delete_then_fail)
+    deleted = await submit(api, wav, headers=deleted_headers)
+    assert deleted.status_code == 404 and deleted.json()["code"] == "not_found"
+
+
+async def test_replay_does_not_resolve_engine(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    wav: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"Idempotency-Key": "no-resolve-on-replay"}
+    first = await submit(api, wav, headers=headers)
+    assert first.status_code == 202
+
+    async def forbidden(*args: Any, **kwargs: Any) -> str:
+        raise AssertionError("resolve_engine called on a replay")
+
+    monkeypatch.setattr(transcriptions_api, "resolve_engine", forbidden)
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json()["id"] == first.json()["id"]
+    assert len(gateway.start_attempts) == 1
+
+
+async def test_replay_of_cancel_requested_queued_job_does_not_start(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+) -> None:
+    headers = {"Idempotency-Key": "cancel-requested-replay"}
+    first = await submit(api, wav, headers=headers)
+    assert first.status_code == 202
+    job_id = first.json()["id"]
+    assert await services.jobs.request_cancel(job_id)
+    attempts = len(gateway.start_attempts)
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 200 and replay.json()["id"] == job_id
+    assert len(gateway.start_attempts) == attempts
+    row = await services.jobs.get(job_id)
+    assert row is not None and row.status == "queued" and row.cancel_requested is True
+
+
+async def test_replay_start_failure_with_workflow_present_returns_200(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"Idempotency-Key": "replay-probe-found"}
+    first = await submit(api, wav, headers=headers)
+    assert first.status_code == 202
+    job_id = first.json()["id"]
+    gateway.statuses.pop(transcription_workflow_id(job_id))
+    gateway.started.clear()
+    gateway.start_attempts.clear()
+
+    async def land_then_reject(job: Any) -> None:
+        gateway.start_attempts.append(job)
+        gateway.started.append(job)
+        gateway.statuses[transcription_workflow_id(job.job_id)] = "RUNNING"
+        raise WorkflowStartRejected("already exists")
+
+    monkeypatch.setattr(gateway, "start_transcription", land_then_reject)
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 200
+    assert replay.headers["idempotent-replayed"] == "true"
+    assert replay.json()["id"] == job_id
+    assert len(gateway.started) == 1
+    row = await services.jobs.get(job_id)
+    assert row is not None and row.source_key is not None
+
+
+async def test_recording_gateway_rejects_duplicate_workflow(
+    api: httpx.AsyncClient, gateway: RecordingGateway, wav: bytes
+) -> None:
+    first = await submit(api, wav)
+    assert first.status_code == 202
+    with pytest.raises(RuntimeError):
+        await gateway.start_transcription(gateway.started[0])
+
+
+async def test_failed_start_replay_returns_404_when_job_deleted_during_probe(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"Idempotency-Key": "deleted-during-failed-start"}
+    first = await submit(api, wav, headers=headers)
+    assert first.status_code == 202
+    job_id = first.json()["id"]
+    gateway.statuses.pop(transcription_workflow_id(job_id))
+
+    async def delete_then_reject(job: Any) -> None:
+        await services.jobs.delete(job.job_id)
+        raise WorkflowStartRejected("definitively rejected")
+
+    monkeypatch.setattr(gateway, "start_transcription", delete_then_reject)
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 404
+    assert replay.json()["code"] == "not_found"
+
+
+async def test_replay_failed_start_returns_refreshed_terminal_job(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"Idempotency-Key": "cancelled-during-failed-start"}
+    first = await submit(api, wav, headers=headers)
+    assert first.status_code == 202
+    job_id = first.json()["id"]
+    gateway.statuses.pop(transcription_workflow_id(job_id))
+
+    async def cancel_then_fail(job: Any) -> None:
+        await services.jobs.request_cancel(job.job_id)
+        assert await services.jobs.mark(job.job_id, "cancelled", stage="done")
+        raise RuntimeError("temporal unavailable")
+
+    monkeypatch.setattr(gateway, "start_transcription", cancel_then_fail)
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json()["id"] == job_id
+    assert replay.json()["status"] == "cancelled"
+    assert replay.json()["cancel_requested"] is True
+
+
+async def test_concurrent_new_upload_and_keyed_replay_keep_job_and_single_workflow(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"Idempotency-Key": "competing-starts"}
+    entered = asyncio.Event()
+    replay_started = asyncio.Event()
+    start_calls = 0
+
+    async def competing_start(job: Any) -> None:
+        nonlocal start_calls
+        start_calls += 1
+        if start_calls == 1:
+            entered.set()
+            await asyncio.wait_for(replay_started.wait(), 5)
+            raise WorkflowStartRejected("definitively rejected")
+        gateway.started.append(job)
+        gateway.statuses[transcription_workflow_id(job.job_id)] = "RUNNING"
+        replay_started.set()
+
+    monkeypatch.setattr(gateway, "start_transcription", competing_start)
+    original_task = asyncio.create_task(submit(api, wav, headers=headers))
+    await asyncio.wait_for(entered.wait(), 5)
+    replay = await submit(api, wav, headers=headers)
+    original = await original_task
+    assert replay.status_code == 200, replay.text
+    assert original.status_code == 202, original.text
+    job_id = replay.json()["id"]
+    assert original.json()["id"] == job_id
+    assert start_calls == 2 and [job.job_id for job in gateway.started] == [job_id]
+    row = await services.jobs.get(job_id)
+    assert row is not None and row.status == "queued"
+    assert row.source_key is not None and await services.store.size(row.source_key) == len(wav)
+    assert (await services.jobs.recent())[0] == 1
+
+
+async def test_replay_start_after_other_attempt_observes_absence_keeps_job(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"Idempotency-Key": "absence-then-replay"}
+    probe_entered = asyncio.Event()
+    replay_started = asyncio.Event()
+    start_calls = 0
+    status_calls = 0
+
+    async def competing_start(job: Any) -> None:
+        nonlocal start_calls
+        start_calls += 1
+        if start_calls == 1:
+            raise WorkflowStartRejected("definitively rejected")
+        gateway.started.append(job)
+        gateway.statuses[transcription_workflow_id(job.job_id)] = "RUNNING"
+        replay_started.set()
+
+    async def delayed_status(workflow_id: str) -> str | None:
+        nonlocal status_calls
+        status_calls += 1
+        if status_calls == 1:
+            probe_entered.set()
+            await asyncio.wait_for(replay_started.wait(), 5)
+            return None
+        return gateway.statuses.get(workflow_id)
+
+    monkeypatch.setattr(gateway, "start_transcription", competing_start)
+    monkeypatch.setattr(gateway, "workflow_status", delayed_status)
+    original_task = asyncio.create_task(submit(api, wav, headers=headers))
+    await asyncio.wait_for(probe_entered.wait(), 5)
+    replay = await submit(api, wav, headers=headers)
+    original = await original_task
+    assert replay.status_code == 200, replay.text
+    assert original.status_code == 503, original.text
+    assert original.json()["code"] == "workflow_unavailable"
+    job_id = replay.json()["id"]
+    assert original.headers["location"] == f"{BASE}/{job_id}"
+    assert start_calls == 2 and [job.job_id for job in gateway.started] == [job_id]
+    row = await services.jobs.get(job_id)
+    assert row is not None and row.status == "queued"
+    assert row.source_key is not None and await services.store.size(row.source_key) == len(wav)
+    assert (await services.jobs.recent())[0] == 1
+
+
+async def test_definitive_rejection_with_workflow_present_returns_202(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def reject_after_landing(job):
+        gateway.statuses[transcription_workflow_id(job.job_id)] = "RUNNING"
+        raise WorkflowStartRejected("already exists")
+
+    monkeypatch.setattr(gateway, "start_transcription", reject_after_landing)
+    response = await submit(api, wav)
+    assert response.status_code == 202, response.text
+    job = response.json()
+    row = await services.jobs.get(job["id"])
+    assert row is not None and row.status == "queued"
+    assert row.source_key is not None and await services.store.size(row.source_key) == len(wav)
+    assert response.headers["location"] == f"{BASE}/{job['id']}"
+
+
+async def test_replay_under_definitive_rejection_keeps_job(
+    api: httpx.AsyncClient, gateway: RecordingGateway, services: Services, wav: bytes
+) -> None:
+    headers = {"Idempotency-Key": "replay-rejected"}
+    first = await submit(api, wav, headers=headers)
+    assert first.status_code == 202
+    job_id = first.json()["id"]
+    gateway.statuses.pop(transcription_workflow_id(job_id))
+    gateway.reject_start = True
+    replay = await submit(api, wav, headers=headers)
+    assert replay.status_code == 503
+    assert replay.json()["code"] == "workflow_unavailable"
+    assert replay.headers["location"] == f"{BASE}/{job_id}"
+    row = await services.jobs.get(job_id)
+    assert row is not None and row.status == "queued"
+    assert row.source_key is not None and await services.store.size(row.source_key) == len(wav)
+    assert len(gateway.started) == 1
+
+
+async def test_start_failure_warnings_name_classification_and_job(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    gateway.fail_start = True
+    with caplog.at_level(logging.WARNING):
+        response = await submit(api, wav)
+    assert response.status_code == 503
+    assert (
+        response.json()["detail"]
+        == "workflow start unconfirmed; retry with the same Idempotency-Key"
+    )
+    total, jobs = await services.jobs.recent()
+    assert total == 1
+    assert any(f"unconfirmed for job {jobs[0].id}" in record.message for record in caplog.records)
+    caplog.clear()
+    gateway.fail_start = False
+    gateway.reject_start = True
+    with caplog.at_level(logging.WARNING):
+        rejected = await submit(api, wav)
+    assert rejected.status_code == 503
+    assert any("definitively rejected for job " in record.message for record in caplog.records)
+
+
+async def test_replay_starts_missing_workflow(
+    api: httpx.AsyncClient, gateway: RecordingGateway, services: Services, wav: bytes
+) -> None:
+    headers = {"Idempotency-Key": "missing-workflow"}
+    fields = {
+        "language": "es",
+        "word_timestamps": "true",
+        "formats": "srt",
+        "options": '{"beam_size": 3}',
+    }
+    first = await submit(api, wav, fields=fields, headers=headers)
+    assert first.status_code == 202
+    job_id = first.json()["id"]
+    async with services.jobs.sessions() as session:
+        row = await session.get(TranscriptionJob, job_id)
+        assert row is not None
+        row.language = "pt"
+        row.options = {"beam_size": 5}
+        row.formats = ["json", "txt"]
+        await session.commit()
+    gateway.statuses.pop(transcription_workflow_id(job_id))
+    replay = await submit(api, wav, fields=fields, headers=headers)
+    assert replay.status_code == 200 and replay.json()["id"] == job_id
+    assert [job.job_id for job in gateway.started] == [job_id, job_id]
+    restarted = gateway.started[-1]
+    assert (
+        restarted.job_id,
+        restarted.engine,
+        restarted.language,
+        restarted.word_timestamps,
+        restarted.source_url,
+    ) == (job_id, "faster-whisper", "pt", True, None)
+    assert restarted.options == {"beam_size": 5}
+    assert restarted.formats == ["json", "txt"]
+
+
+async def test_race_path_confirms_the_winner_s_job(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"Idempotency-Key": "race-key"}
+    first = await submit(api, wav, headers=headers)
+    assert first.status_code == 202
+    job_id = first.json()["id"]
+    gateway.statuses.pop(transcription_workflow_id(job_id))
+    gateway.started.clear()
+    await drift_default_engine(services)
+
+    stub_race_lookups(services, monkeypatch)
+    monkeypatch.setattr(transcriptions_api, "gate_submission", allow_any_gate)
+    loser = await submit(api, wav, headers=headers)
+    assert loser.status_code == 200, loser.text
+    assert loser.headers["idempotent-replayed"] == "true"
+    assert loser.json()["id"] == job_id
+    assert loser.json()["engine"] == "faster-whisper"
+    stored = await services.jobs.get(job_id)
+    assert stored is not None and stored.engine == "faster-whisper"
+    assert [job.job_id for job in gateway.started] == [job_id]
+
+
+async def test_race_path_does_not_restart_running_workflow(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    wav: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"Idempotency-Key": "race-running-key"}
+    first = await submit(api, wav, headers=headers)
+    assert first.status_code == 202
+    job_id = first.json()["id"]
+    gateway.started.clear()
+    stub_race_lookups(services, monkeypatch)
+    loser = await submit(api, wav, headers=headers)
+    assert loser.status_code == 200, loser.text
+    assert loser.json()["id"] == job_id
+    assert gateway.started == []
+    assert len(gateway.start_attempts) == 1
 
 
 # -- Lifecycle --------------------------------------------------------------------------
@@ -313,10 +1105,10 @@ async def test_list_get_cancel_delete(
 
     cancelled = await api.post(f"{BASE}/{ids[0]}/cancel", headers=AUTH)
     assert cancelled.status_code == 202 and cancelled.json()["cancel_requested"] is True
-    assert gateway.cancelled == [f"transcription-{ids[0]}"]
+    assert gateway.cancelled == [transcription_workflow_id(ids[0])]
 
     # A workflow Temporal never heard of: the job is cancelled directly.
-    gateway.statuses.pop(f"transcription-{ids[1]}")
+    gateway.statuses.pop(transcription_workflow_id(ids[1]))
     lost = (await api.post(f"{BASE}/{ids[1]}/cancel", headers=AUTH)).json()
     assert lost["status"] == "cancelled"
     again = await api.post(f"{BASE}/{ids[1]}/cancel", headers=AUTH)

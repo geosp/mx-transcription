@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import uuid
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,12 @@ from mx_transcription.storage.files import reserve_temp_path
 from mx_transcription.storage.keys import source_object_key
 from mx_transcription.workers.cpu_activities import CpuActivities
 from mx_transcription.workers.fetch_client import FetchClient, FetchFailure
-from mx_transcription.workers.types import FetchMediaInput, PrepareMediaInput
+from mx_transcription.workers.types import (
+    FetchMediaInput,
+    FinalizeTranscriptInput,
+    MarkJobInput,
+    PrepareMediaInput,
+)
 from tests.fakes.engine import FakeEngine
 from tests.fakes.fetcher import KEY, URL, FakeFetcher, small_wav
 from tests.pipeline import activities
@@ -565,3 +571,61 @@ async def test_paused_lower_commit_cannot_replace_winning_artifact(
     (artifact,) = await services.artifacts.for_job(job_id, kind="source")
     assert artifact.storage_key == source_object_key(job_id, 2)
     assert await services.store.read_bytes(artifact.storage_key) == b"new"
+
+
+@pytest.mark.parametrize(
+    "step", ["fetch_media", "prepare_media", "finalize_transcript"], ids=lambda step: step
+)
+@pytest.mark.parametrize(
+    "outcome", ["cancelled", "failed", "complete", "deleted"], ids=lambda outcome: outcome
+)
+async def test_media_activities_refuse_terminal_jobs(
+    services: Services,
+    settings: Settings,
+    fake_fetcher: FakeFetcher,
+    step: str,
+    outcome: str,
+) -> None:
+    job_id = await make_url_job(services)
+    status = "cancelled" if outcome == "deleted" else outcome
+    assert await services.jobs.mark(job_id, status, stage="done")
+    if outcome == "deleted":
+        assert await services.jobs.delete(job_id)
+    activity = cpu(services, settings, fake_fetcher)
+    env = ActivityEnvironment()
+    request = {
+        "fetch_media": FetchMediaInput(job_id, url=MEDIA_URL),
+        "prepare_media": PrepareMediaInput(job_id),
+        "finalize_transcript": FinalizeTranscriptInput(job_id, "missing-result.json", ["json"]),
+    }[step]
+    with pytest.raises(ApplicationError) as exc:
+        await env.run(getattr(activity, step), request)
+    assert exc.value.type == "internal_error" and exc.value.non_retryable
+    expected = (
+        f"job {job_id} no longer exists"
+        if outcome == "deleted"
+        else f"job {job_id} is no longer active"
+    )
+    assert expected in str(exc.value)
+    assert fake_fetcher.calls == []
+
+
+async def test_mark_job_logs_cancel_requested_refusal(
+    services: Services,
+    settings: Settings,
+    fake_fetcher: FakeFetcher,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    job_id = await make_url_job(services)
+    assert await services.jobs.request_cancel(job_id)
+    activity = cpu(services, settings, fake_fetcher)
+    with caplog.at_level(logging.INFO):
+        updated = await ActivityEnvironment().run(
+            activity.mark_job, MarkJobInput(job_id, "running", stage="preparing")
+        )
+    assert updated is False
+    assert any(
+        "refused status running" in record.message
+        and "cancellation requested" in record.message
+        for record in caplog.records
+    )

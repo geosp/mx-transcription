@@ -8,6 +8,7 @@ services with the flag off.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -16,10 +17,20 @@ from typing import Any
 import httpx
 import pytest
 
+from mx_transcription.api import transcriptions as transcriptions_api
 from mx_transcription.api.app import create_app
-from mx_transcription.api.services import Services
+from mx_transcription.api.services import Services, WorkflowStartRejected
 from mx_transcription.config import Settings
-from tests.conftest import AUTH, make_settings
+from mx_transcription.persistence.models import TranscriptionJob
+from mx_transcription.workers.types import transcription_workflow_id
+from tests.conftest import (
+    AUTH,
+    allow_any_gate,
+    drift_default_engine,
+    lose_start_ack,
+    make_settings,
+    stub_race_lookups,
+)
 from tests.fakes.fetcher import KEY, URL
 from tests.fakes.workflows import RecordingGateway
 
@@ -106,6 +117,214 @@ async def test_from_url_preserves_reservation_when_temporal_is_down(
     assert len(gateway.started) == 1
 
 
+async def test_url_replay_under_definitive_rejection_keeps_job(
+    api: httpx.AsyncClient, gateway: RecordingGateway, services: Services
+) -> None:
+    headers = {"Idempotency-Key": "replay-rejected-url"}
+    first = await submit_url(api, headers=headers)
+    assert first.status_code == 202
+    job_id = first.json()["id"]
+    gateway.statuses.pop(transcription_workflow_id(job_id))
+    gateway.reject_start = True
+    replay = await submit_url(api, headers=headers)
+    assert replay.status_code == 503
+    assert replay.json()["code"] == "workflow_unavailable"
+    assert replay.headers["location"] == f"{BASE}/{job_id}"
+    row = await services.jobs.get(job_id)
+    assert row is not None and row.status == "queued"
+    assert len(gateway.started) == 1
+
+
+@pytest.mark.parametrize("probe_unreachable", [False, True], ids=["absent", "probe-failed"])
+async def test_url_definitive_rejection_keeps_new_job(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    probe_unreachable: bool,
+) -> None:
+    gateway.reject_start = True
+    gateway.unreachable = probe_unreachable
+    headers = {"Idempotency-Key": f"url-rejected-{probe_unreachable}"}
+    response = await submit_url(api, headers=headers)
+    assert response.status_code == 503
+    assert response.headers["location"].startswith(f"{BASE}/")
+    row = await services.jobs.get(response.headers["location"].rsplit("/", 1)[-1])
+    assert row is not None and row.status == "queued" and row.source_url == MEDIA_URL
+    assert gateway.started == []
+    gateway.reject_start = False
+    gateway.unreachable = False
+    replay = await submit_url(api, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json()["id"] == row.id
+    assert len(gateway.started) == 1
+
+
+async def test_url_definitive_rejection_with_workflow_present_returns_202(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def reject_after_landing(job: Any) -> None:
+        gateway.statuses[transcription_workflow_id(job.job_id)] = "RUNNING"
+        raise WorkflowStartRejected("already exists")
+
+    monkeypatch.setattr(gateway, "start_transcription", reject_after_landing)
+    response = await submit_url(api, headers={"Idempotency-Key": "url-already-running"})
+    assert response.status_code == 202, response.text
+    job_id = response.json()["id"]
+    row = await services.jobs.get(job_id)
+    assert row is not None and row.status == "queued" and row.source_url == MEDIA_URL
+
+
+async def test_url_replay_with_temporal_unreachable_keeps_job(
+    api: httpx.AsyncClient, gateway: RecordingGateway, services: Services
+) -> None:
+    headers = {"Idempotency-Key": "url-replay-probe-down"}
+    first = await submit_url(api, headers=headers)
+    assert first.status_code == 202
+    job_id = first.json()["id"]
+    gateway.statuses.pop(transcription_workflow_id(job_id))
+    gateway.unreachable = True
+    replay = await submit_url(api, headers=headers)
+    assert replay.status_code == 503
+    assert replay.headers["location"] == f"{BASE}/{job_id}"
+    row = await services.jobs.get(job_id)
+    assert row is not None and row.status == "queued"
+    assert len(gateway.started) == 1
+    assert len(gateway.start_attempts) == 1
+
+
+async def test_url_concurrent_submission_and_replay_keep_job_and_single_workflow(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"Idempotency-Key": "url-competing-starts"}
+    entered = asyncio.Event()
+    replay_started = asyncio.Event()
+    start_calls = 0
+
+    async def competing_start(job: Any) -> None:
+        nonlocal start_calls
+        start_calls += 1
+        gateway.start_attempts.append(job)
+        if start_calls == 1:
+            entered.set()
+            await asyncio.wait_for(replay_started.wait(), 5)
+            raise WorkflowStartRejected("definitively rejected")
+        gateway.started.append(job)
+        gateway.statuses[transcription_workflow_id(job.job_id)] = "RUNNING"
+        replay_started.set()
+
+    monkeypatch.setattr(gateway, "start_transcription", competing_start)
+    original_task = asyncio.create_task(submit_url(api, headers=headers))
+    await asyncio.wait_for(entered.wait(), 5)
+    replay = await submit_url(api, headers=headers)
+    original = await original_task
+    assert replay.status_code == 200, replay.text
+    assert original.status_code == 202, original.text
+    job_id = replay.json()["id"]
+    assert original.json()["id"] == job_id
+    assert start_calls == 2 and [job.job_id for job in gateway.started] == [job_id]
+    row = await services.jobs.get(job_id)
+    assert row is not None and row.status == "queued" and row.source_url == MEDIA_URL
+    assert (await services.jobs.recent())[0] == 1
+
+
+async def test_url_workflow_input_uses_settings_fetch_timeout(
+    settings: Settings,
+    services: Services,
+    gateway: RecordingGateway,
+) -> None:
+    async with client_with(
+        settings.model_copy(update={"fetch_timeout_sec": 123.0}), services
+    ) as api:
+        response = await submit_url(api, headers={"Idempotency-Key": "url-timeout-prop"})
+    assert response.status_code == 202, response.text
+    assert gateway.started[-1].fetch_wall_timeout_sec == 123.0
+
+
+async def test_url_replay_start_after_other_attempt_observes_absence_keeps_job(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"Idempotency-Key": "url-absence-then-replay"}
+    probe_entered = asyncio.Event()
+    replay_started = asyncio.Event()
+    start_calls = 0
+    status_calls = 0
+
+    async def competing_start(job: Any) -> None:
+        nonlocal start_calls
+        start_calls += 1
+        if start_calls == 1:
+            raise WorkflowStartRejected("definitively rejected")
+        gateway.started.append(job)
+        gateway.statuses[transcription_workflow_id(job.job_id)] = "RUNNING"
+        replay_started.set()
+
+    async def delayed_status(workflow_id: str) -> str | None:
+        nonlocal status_calls
+        status_calls += 1
+        if status_calls == 1:
+            probe_entered.set()
+            await asyncio.wait_for(replay_started.wait(), 5)
+            return None
+        return gateway.statuses.get(workflow_id)
+
+    monkeypatch.setattr(gateway, "start_transcription", competing_start)
+    monkeypatch.setattr(gateway, "workflow_status", delayed_status)
+    original_task = asyncio.create_task(submit_url(api, headers=headers))
+    await asyncio.wait_for(probe_entered.wait(), 5)
+    replay = await submit_url(api, headers=headers)
+    original = await original_task
+    assert replay.status_code == 200, replay.text
+    assert original.status_code == 503, original.text
+    job_id = replay.json()["id"]
+    assert original.headers["location"] == f"{BASE}/{job_id}"
+    assert start_calls == 2 and [job.job_id for job in gateway.started] == [job_id]
+    row = await services.jobs.get(job_id)
+    assert row is not None and row.status == "queued" and row.source_url == MEDIA_URL
+    assert (await services.jobs.recent())[0] == 1
+
+
+async def test_url_replay_starts_missing_workflow_from_stored_row(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    settings: Settings,
+) -> None:
+    headers = {"Idempotency-Key": "url-restart-stored-row"}
+    first = await submit_url(api, headers=headers)
+    assert first.status_code == 202
+    job_id = first.json()["id"]
+    async with services.jobs.sessions() as session:
+        row = await session.get(TranscriptionJob, job_id)
+        assert row is not None
+        row.language = "pt"
+        row.options = {"beam_size": 5}
+        row.formats = ["json", "txt"]
+        await session.commit()
+    gateway.statuses.pop(transcription_workflow_id(job_id))
+    replay = await submit_url(api, headers=headers)
+    assert replay.status_code == 200 and replay.json()["id"] == job_id
+    assert [job.job_id for job in gateway.started][-1] == job_id
+    restarted = gateway.started[-1]
+    assert (
+        restarted.job_id,
+        restarted.engine,
+        restarted.language,
+        restarted.source_url,
+        restarted.fetch_wall_timeout_sec,
+    ) == (job_id, "faster-whisper", "pt", MEDIA_URL, settings.fetch_timeout_sec)
+    assert restarted.options == {"beam_size": 5}
+    assert restarted.formats == ["json", "txt"]
+
+
 # -- Validation (R13: refused URLs create no job) ---------------------------------------
 
 
@@ -175,6 +394,7 @@ async def test_replays_same_request_and_conflicts_on_different(
     assert replay.headers["idempotent-replayed"] == "true"
     assert replay.json()["id"] == first.json()["id"]
     assert len(gateway.started) == 1
+    assert len(gateway.start_attempts) == 1
 
     conflict = await submit_url(api, "https://other.example.com/b.mp3", headers=key)
     assert conflict.status_code == 409 and conflict.json()["code"] == "idempotency_conflict"
@@ -192,6 +412,50 @@ async def test_fingerprint_follows_the_normalized_url(api: httpx.AsyncClient) ->
     # The query selects the media: a different query is a different request.
     query = await submit_url(api, "https://media.example.com:8443/A.MP3?token=2", headers=key)
     assert query.status_code == 409
+
+
+async def test_url_replay_after_default_engine_change(
+    api: httpx.AsyncClient, gateway: RecordingGateway, services: Services
+) -> None:
+    key = {"Idempotency-Key": "url-default-drift"}
+    first = await submit_url(api, headers=key)
+    assert first.status_code == 202
+    await drift_default_engine(services)
+    replay = await submit_url(api, headers=key)
+    assert replay.status_code == 200, replay.text
+    assert replay.headers["idempotent-replayed"] == "true"
+    assert replay.json()["id"] == first.json()["id"]
+    assert replay.json()["engine"] == "faster-whisper"
+    stored = await services.jobs.get(first.json()["id"])
+    assert stored is not None and stored.engine == "faster-whisper"
+    conflict = await submit_url(api, fields={"engine": "other-engine"}, headers=key)
+    assert conflict.status_code == 409
+    assert conflict.json()["code"] == "idempotency_conflict"
+
+
+async def test_url_race_path_confirms_winner_after_default_engine_change(
+    api: httpx.AsyncClient,
+    gateway: RecordingGateway,
+    services: Services,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = {"Idempotency-Key": "url-race-drift"}
+    first = await submit_url(api, headers=key)
+    assert first.status_code == 202
+    job_id = first.json()["id"]
+    gateway.statuses.pop(transcription_workflow_id(job_id))
+    gateway.started.clear()
+    await drift_default_engine(services)
+
+    monkeypatch.setattr(transcriptions_api, "gate_submission", allow_any_gate)
+    stub_race_lookups(services, monkeypatch)
+    loser = await submit_url(api, headers=key)
+    assert loser.status_code == 200, loser.text
+    assert loser.json()["id"] == job_id
+    assert loser.json()["engine"] == "faster-whisper"
+    stored = await services.jobs.get(job_id)
+    assert stored is not None and stored.engine == "faster-whisper"
+    assert [job.job_id for job in gateway.started] == [job_id]
 
 
 # -- Feature flag (R15, R11) ------------------------------------------------------------
@@ -230,13 +494,7 @@ async def test_url_submission_recovers_lost_start_acknowledgement(
     gateway: RecordingGateway,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    start = gateway.start_transcription
-
-    async def lose_reply(job):
-        await start(job)
-        raise TimeoutError("start acknowledgement lost")
-
-    monkeypatch.setattr(gateway, "start_transcription", lose_reply)
+    lose_start_ack(gateway, monkeypatch)
     headers = {"Idempotency-Key": "lost-start-ack"}
     first = await submit_url(api, headers=headers)
     replay = await submit_url(api, headers=headers)
@@ -244,3 +502,4 @@ async def test_url_submission_recovers_lost_start_acknowledgement(
     assert replay.status_code == 200
     assert replay.json()["id"] == first.json()["id"]
     assert len(gateway.started) == 1
+    assert len(gateway.start_attempts) == 1

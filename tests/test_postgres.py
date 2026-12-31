@@ -76,6 +76,10 @@ async def test_url_source_fields(pg_sessions: Any) -> None:
     await suite.run_url_source_fields(pg_sessions)
 
 
+async def test_running_mark_rejects_cancelled_and_missing_jobs(pg_sessions: Any) -> None:
+    await suite.run_running_mark_rejects_cancelled_and_missing_jobs(pg_sessions)
+
+
 async def test_idempotency_key_is_unique(pg_sessions: Any) -> None:
     await suite.run_idempotency(pg_sessions)
 
